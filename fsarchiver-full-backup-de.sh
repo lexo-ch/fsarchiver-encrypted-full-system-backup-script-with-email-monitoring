@@ -5,102 +5,85 @@
 #####################################################################
 # Dieses Script erstellt automatisierte Backups von Dateisystemen
 # mit fsarchiver und unterstützt:
+# - Konfigurations-Assistent (erkennt Laufwerke und fragt alle Einstellungen ab)
 # - UUID-basierte Erkennung von lokalen Backup-Laufwerken
 # - Netzwerk-Laufwerke (SMB/CIFS, NFS) über Netzwerk-Pfad-Erkennung
 # - Intelligente Auswahl des optimalen Backup-Laufwerks
 # - Automatische Versionierung mit konfigurierbarer Anzahl zu behaltender Versionen
 # - Verschlüsselte Archive (optional)
-# - E-Mail-Benachrichtigungen mit konfigurierbaren Nachrichten
+# - E-Mail-Benachrichtigungen über ssmtp (optional)
 # - Ausschluss bestimmter Pfade vom Backup
 # - ZSTD-Kompression mit konfigurierbarem Level
 # - Backup-Validierung (Dateigrösse und Existenz)
 # - Schutz vor Backup auf das gleiche Laufwerk wie die Quelle
 # - Umgang mit temporären fsarchiver Mount-Points
-# - SSMTP-Konfigurationsprüfung
 # - Korrekte Behandlung von Unterbrechungen (CTRL+C, SIGTERM, etc.)
-#####################################################################
-
-#####################################################################
-# BENUTZER-KONFIGURATION
-#####################################################################
-
-# Backup-Parameter Konfiguration
-# Format: BACKUP_PARAMETERS["Backup Name"]="Backup-Datei-Basis-Name:Mount-Point oder Gerätepfad für Backup"
-# WICHTIG: Der Backup-Datei-Name ist nur der Basis-Name. Das Script fügt automatisch
-# einen Zeitstempel hinzu für die Versionierung (z.B. backup-efi-20250625-123456.fsa)
-declare -A BACKUP_PARAMETERS
-BACKUP_PARAMETERS["EFI"]="backup-efi:/boot/efi"
-BACKUP_PARAMETERS["System"]="backup-root:/"
-
-# BACKUP_PARAMETERS["DATA"]="backup-data:/media/username/DATA"  # Beispiel - auskommentiert
-
-# UUID-Array für lokale Backup-Laufwerke und Netzwerk-Pfade für Netzwerk-Laufwerke
-# 
-# LOKALE LAUFWERKE:
-# Fügen Sie hier die UUIDs Ihrer lokalen Backup-Laufwerke hinzu
-# Um die UUID eines Laufwerks zu finden, verwenden Sie den Befehl:
-# lsblk -o NAME,UUID,LABEL,SIZE,VENDOR,MODEL,MOUNTPOINT
 #
-# NETZWERK-LAUFWERKE:
-# Fügen Sie hier die Netzwerk-Pfade Ihrer gemounteten Netzwerk-Laufwerke hinzu
-# Format für SMB/CIFS: "//server/share" oder "//ip-adresse/share"
-# Format für NFS: "server:/path" oder "ip-adresse:/path"
-# 
-# Das Script erkennt automatisch ob es sich um ein lokales Laufwerk (UUID) oder
-# ein Netzwerk-Laufwerk (enthält Schrägstriche) handelt.
+# AUFRUF:
+#   sudo ./fsarchiver-full-backup-de.sh              Backup ausführen
+#   sudo ./fsarchiver-full-backup-de.sh --setup      Konfigurations-Assistent starten
+#   sudo ./fsarchiver-full-backup-de.sh --config F   Andere Konfigurationsdatei verwenden
+#   ./fsarchiver-full-backup-de.sh --help            Hilfe anzeigen
 #
-# WICHTIG FÜR NETZWERK-LAUFWERKE:
-# - Das Netzwerk-Laufwerk muss bereits gemountet sein bevor das Script ausgeführt wird
-# - Das Script prüft ob das Netzwerk-Laufwerk verfügbar und beschreibbar ist
-# - Verwenden Sie den exakten Pfad wie er von findmnt angezeigt wird
-BACKUP_DRIVE_UUIDS=(
-    "12345678-1234-1234-1234-123456789abc"     # Local USB drive (UUID) - REPLACE WITH YOUR UUID
-    "//your-server.local/backup"               # SMB network drive - REPLACE WITH YOUR PATH
-    # "192.168.1.100:/mnt/backup"              # NFS network drive example - UNCOMMENT AND EDIT
-)
+# KONFIGURATION:
+# Dieses Script enthält bewusst KEINE systemspezifischen Werte. Beim ersten
+# Start (oder mit --setup) erstellt ein Assistent die Konfigurationsdatei
+# (Standard: /etc/fsarchiver-backup.conf). Das Script selbst kann dadurch
+# unverändert in ein Git-Repository eingecheckt werden.
+#
+# Die Konfigurationsdatei wird als Bash-Code eingelesen und kann jede der
+# Standardwerte unten überschreiben (z.B. EXCLUDE_PATHS oder MAIL_BODY_*).
+#####################################################################
 
-# Versionierung Konfiguration
+#####################################################################
+# STANDARDWERTE (werden durch die Konfigurationsdatei überschrieben)
+#####################################################################
+
+# Pfad der Konfigurationsdatei (kann mit --config oder der Umgebungsvariable
+# FSARCHIVER_BACKUP_CONFIG geändert werden)
+CONFIG_FILE="${FSARCHIVER_BACKUP_CONFIG:-/etc/fsarchiver-backup.conf}"
+
+# Zu sichernde Dateisysteme
+# Format: BACKUP_PARAMETERS["Name"]="Basis-Dateiname:Mount-Point oder Gerätepfad"
+# Das Script hängt automatisch einen Zeitstempel an (z.B. backup-efi-20250625-123456.fsa)
+declare -A BACKUP_PARAMETERS=()
+
+# Backup-Ziele. Mögliche Einträge:
+# - UUID eines lokalen Laufwerks        z.B. "12345678-1234-1234-1234-123456789abc"
+# - SMB/CIFS-Freigabe (gemountet)       z.B. "//server/share"
+# - NFS-Export (gemountet)              z.B. "server:/pfad"
+# - Mount-Point                         z.B. "/media/backup"
+# Bei mehreren verfügbaren Zielen wird das Ziel verwendet, dessen neuestes
+# Backup am ältesten ist (automatische Rotation zwischen den Laufwerken).
+BACKUP_DRIVE_UUIDS=()
+
 # Anzahl der zu behaltenden Backup-Versionen pro Backup-Typ
-# Das Script erstellt zeitgestempelte Backups (z.B. backup-efi-20250625-123456.fsa)
-# und behält die neuesten X Versionen. Ältere Versionen werden automatisch gelöscht.
-# 
-# AUSWAHL DES BACKUP-LAUFWERKS BEI MEHREREN VERFÜGBAREN LAUFWERKEN:
-# Das Script vergleicht das jeweils neueste Backup jeden Typs auf allen verfügbaren
-# Laufwerken (lokal und Netzwerk) und wählt das Laufwerk aus, dessen neustes Backup 
-# am ältesten ist. Dies stellt sicher, dass das Laufwerk verwendet wird, das am 
-# dringendsten ein Update benötigt.
 VERSIONS_TO_KEEP=1
 
 # Backup-Log-Datei Speicherort
 BACKUP_LOG="/var/log/fsarchiver-bkp.log"
 
-# Passwort-Datei Speicherort (OPTIONAL)
-# Zur Erhöhung der Sicherheit sollte diese Datei auf einem verschlüsselten Volume 
-# mit nur-Root-Zugriff gespeichert werden
-# Kommentieren Sie diese Zeile aus, um Backups ohne Verschlüsselung zu erstellen
-# PASSWORD_FILE="/root/backup-password.txt"
+# Passwort-Datei für verschlüsselte Archive (leer = keine Verschlüsselung)
+PASSWORD_FILE=""
 
-# E-Mail-Konfiguration für Benachrichtigungen
-# Setzen Sie den Benutzer für den E-Mail-Versand. Das Script verwendet ssmtp.
-# Denken Sie daran, /etc/ssmtp/ssmtp.conf zu bearbeiten und folgende Optionen zu setzen:
-## mailhub=ihr-mailserver.tld:587
-## hostname=ihr-gewünschter-hostname
-## FromLineOverride=YES                    ### Wichtig, damit das Script den korrekten Absendernamen setzen kann
-## UseSTARTTLS=YES                         ### Standard für Mail-Versand über Port 587
-## UseTLS=NO
-## AuthUser=ihr-benutzername@ihre-domain.tld
-## AuthPass=ihr-email-account-passwort
-MAIL_FROM="backup-system <backup@your-domain.tld>"
-MAIL_TO="admin@your-domain.tld"
+# E-Mail-Benachrichtigungen (Versand über ssmtp, siehe /etc/ssmtp/ssmtp.conf)
+MAIL_ENABLED=false
+MAIL_FROM=""
+MAIL_TO=""
 MAIL_SUBJECT_ERROR="[FEHLER] Fehler bei der Datensicherung von $(hostname)"
 MAIL_SUBJECT_SUCCESS="[ERFOLG] Datensicherung von $(hostname) erfolgreich abgeschlossen"
 MAIL_SUBJECT_INTERRUPTED="[ABBRUCH] Datensicherung von $(hostname) wurde unterbrochen"
 
-# E-Mail-Inhalt Konfiguration
+# E-Mail-Inhalt
 # Verfügbare Platzhalter: {BACKUP_DATE}, {RUNTIME_MIN}, {RUNTIME_SEC}, {ERROR_DETAILS}
 MAIL_BODY_SUCCESS="Datensicherung erfolgreich abgeschlossen am: {BACKUP_DATE}\nLaufzeit: {RUNTIME_MIN} Minuten und {RUNTIME_SEC} Sekunden."
 MAIL_BODY_ERROR="Datensicherung fehlgeschlagen!\n\nBackup-Start: {BACKUP_DATE}\nLaufzeit: {RUNTIME_MIN} Minuten und {RUNTIME_SEC} Sekunden.\n\nFEHLERBERICHT:\n{ERROR_DETAILS}"
 MAIL_BODY_INTERRUPTED="Datensicherung wurde unterbrochen!\n\nBackup-Start: {BACKUP_DATE}\nUnterbrochen nach: {RUNTIME_MIN} Minuten und {RUNTIME_SEC} Sekunden.\n\nDie Datensicherung wurde durch Benutzereingriff (CTRL+C) oder Systemsignal beendet.\nUnvollständige Backup-Dateien wurden entfernt."
+
+# ZSTD-Komprimierungslevel (1-22)
+# 1 = schnellste/schwächste Komprimierung, 22 = langsamste/beste Komprimierung.
+# Standard von zstd ist 3. Levels über 20 benötigen sehr viel Arbeitsspeicher.
+ZSTD_COMPRESSION_VALUE=10
 
 # Pfade die vom Backup ausgeschlossen werden sollen
 # 
@@ -364,7 +347,7 @@ EXCLUDE_PATHS=(
     "*/.ecryptfs/*"                 # eCryptFS
     
     # ===========================================
-    # GROssE IMAGE-DATEIEN (OPTIONAL - auskommentiert da sie sehr gross sein können)
+    # GROSSE IMAGE-DATEIEN (OPTIONAL - auskommentiert da sie sehr gross sein können)
     # ===========================================
     
     # HINWEIS: Diese Patterns sind auskommentiert, da Image-Dateien oft wichtige
@@ -381,11 +364,6 @@ EXCLUDE_PATHS=(
     "*/.steam/steam/dumps/*"        # Steam-Crash-Dumps
     "*/.local/share/Steam/logs/*"   # Steam-Logs (alternative Location)
 )
-
-# ZSTD-Komprimierungslevel (0-22)
-# 0 = keine Komprimierung, 1 = schnellste/schlechteste Komprimierung, 22 = langsamste/beste Komprimierung
-# Standard ist 3. Werte über 19 gelten als "Ultra"-Einstellungen und sollten vorsichtig verwendet werden.
-ZSTD_COMPRESSION_VALUE=5
 
 #####################################################################
 # SYSTEM-FUNKTIONEN UND HILFSFUNKTIONEN
@@ -404,6 +382,73 @@ ERROR_MSG=""
 SCRIPT_INTERRUPTED=false
 CURRENT_BACKUP_FILE=""
 CURRENT_FSARCHIVER_PID=""
+SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
+RUN_SETUP=false
+
+# Funktion zum Versenden einer E-Mail (nur wenn MAIL_ENABLED=true)
+# Parameter: $1 = Betreff, $2 = Inhalt (\n wird als Zeilenumbruch interpretiert)
+send_mail() {
+    local subject="$1"
+    local body="$2"
+
+    if [[ "${MAIL_ENABLED:-false}" != true ]]; then
+        return 0
+    fi
+
+    if printf 'From: %s\nSubject: %s\nTo: %s\n\n%b\n' "$MAIL_FROM" "$subject" "$MAIL_TO" "$body" | ssmtp -t 2>/dev/null; then
+        echo -e "${GREEN}✓ E-Mail versendet an $MAIL_TO${NC}"
+        return 0
+    else
+        echo -e "${RED}✗ E-Mail konnte nicht versendet werden (ssmtp-Konfiguration prüfen)${NC}"
+        return 1
+    fi
+}
+
+show_usage() {
+    cat <<EOF
+Verwendung: $(basename "$0") [OPTIONEN]
+
+Erstellt versionierte fsarchiver-Backups der konfigurierten Dateisysteme.
+
+Optionen:
+  -s, --setup          Konfigurations-Assistent starten (erstellt oder ändert die Konfiguration)
+  -c, --config DATEI   Konfigurationsdatei verwenden (Standard: /etc/fsarchiver-backup.conf)
+  -h, --help           Diese Hilfe anzeigen
+
+Ohne Konfigurationsdatei startet bei interaktivem Aufruf automatisch der Assistent.
+Bei nicht-interaktivem Aufruf (z.B. cron) bricht das Script mit einem Hinweis ab.
+EOF
+}
+
+# Kommandozeilen-Argumente verarbeiten
+while (( $# > 0 )); do
+    case "$1" in
+        -s|--setup)
+            RUN_SETUP=true
+            ;;
+        -c|--config)
+            shift
+            if [[ -z "${1:-}" ]]; then
+                echo -e "${RED}Fehler: --config benötigt einen Dateipfad${NC}" >&2
+                exit 1
+            fi
+            CONFIG_FILE="$1"
+            ;;
+        --config=*)
+            CONFIG_FILE="${1#*=}"
+            ;;
+        -h|--help)
+            show_usage
+            exit 0
+            ;;
+        *)
+            echo -e "${RED}Unbekannte Option: $1${NC}" >&2
+            show_usage >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
 
 # Prüfung ob das Script als root ausgeführt wird
 if [[ $EUID -ne 0 ]]; then
@@ -478,8 +523,7 @@ send_interrupted_mail_and_exit() {
     mail_body="${mail_body//\{RUNTIME_MIN\}/$RUNTIME_MINUTES}"
     mail_body="${mail_body//\{RUNTIME_SEC\}/$RUNTIME_SECONDS}"
     
-    echo -e "From: $MAIL_FROM\nSubject: $MAIL_SUBJECT_INTERRUPTED\nTo: $MAIL_TO\n\n$mail_body" | ssmtp -t 2>/dev/null
-    echo -e "${YELLOW}Abbruch-E-Mail versendet${NC}"
+    send_mail "$MAIL_SUBJECT_INTERRUPTED" "$mail_body"
     
     echo -e "${RED}========================================${NC}"
     echo -e "${RED}BACKUP WURDE UNTERBROCHEN${NC}"
@@ -489,9 +533,6 @@ send_interrupted_mail_and_exit() {
     exit 130  # Standard Exit-Code für SIGINT
 }
 
-# Signal Handler einrichten
-# Behandelt SIGINT (Ctrl+C), SIGTERM (Beendigung), und SIGHUP (Terminal closed)
-trap 'cleanup_on_interrupt; send_interrupted_mail_and_exit' SIGINT SIGTERM SIGHUP
 
 # Funktion zur Überprüfung der SSMTP-Konfiguration
 check_ssmtp_configuration() {
@@ -563,12 +604,623 @@ show_ssmtp_configuration_help() {
     echo -e "${YELLOW}sudo nano /etc/ssmtp/ssmtp.conf${NC}"
 }
 
-# SSMTP-Konfiguration prüfen (Kritisch - Script bricht bei Fehlern ab)
-if ! check_ssmtp_configuration; then
-    echo -e "${RED}Kritischer Fehler: SSMTP ist nicht ordnungsgemäss installiert oder konfiguriert.${NC}"
-    echo -e "${RED}E-Mail-Benachrichtigungen sind für dieses Backup-Script erforderlich.${NC}"
-    echo -e "${RED}Script wird beendet.${NC}"
-    exit 1
+#####################################################################
+# KONFIGURATIONS-ASSISTENT
+#####################################################################
+
+# Von fsarchiver unterstützte Dateisysteme (Kandidaten für Backup-Quellen)
+WIZARD_SOURCE_FSTYPES="ext2,ext3,ext4,btrfs,xfs,vfat,reiserfs,reiser4,jfs,ntfs,ntfs3"
+WIZARD_NETWORK_FSTYPES="nfs,nfs4,cifs,smb3"
+
+# --- Eingabe-Hilfsfunktionen (lesen immer direkt vom Terminal) ---
+
+# Freitext abfragen. Ausgabe: Antwort oder Standardwert
+wizard_ask() {
+    local prompt="$1"
+    local default="${2:-}"
+    local answer
+    if [[ -n "$default" ]]; then
+        read -r -p "$(echo -e "${BLUE}?${NC} ${prompt} [${default}]: ")" answer </dev/tty
+    else
+        read -r -p "$(echo -e "${BLUE}?${NC} ${prompt}: ")" answer </dev/tty
+    fi
+    printf '%s' "${answer:-$default}"
+}
+
+# Ja/Nein abfragen. Rückgabe: 0 = ja, 1 = nein. Standard: "j" oder "n"
+wizard_yes_no() {
+    local prompt="$1"
+    local default="${2:-n}"
+    local hint answer
+    [[ "$default" == "j" ]] && hint="J/n" || hint="j/N"
+    while true; do
+        read -r -p "$(echo -e "${BLUE}?${NC} ${prompt} [${hint}]: ")" answer </dev/tty
+        answer="${answer:-$default}"
+        case "${answer,,}" in
+            j|ja|y|yes) return 0 ;;
+            n|nein|no) return 1 ;;
+            *) echo -e "${YELLOW}  Bitte 'j' oder 'n' eingeben.${NC}" >&2 ;;
+        esac
+    done
+}
+
+# Ganzzahl in einem Bereich abfragen
+wizard_number() {
+    local prompt="$1" default="$2" min="$3" max="$4"
+    local answer
+    while true; do
+        answer=$(wizard_ask "$prompt ($min-$max)" "$default")
+        if [[ "$answer" =~ ^[0-9]+$ ]] && (( answer >= min && answer <= max )); then
+            printf '%s' "$answer"
+            return 0
+        fi
+        echo -e "${YELLOW}  Bitte eine Zahl zwischen $min und $max eingeben.${NC}" >&2
+    done
+}
+
+# Auswahl wie "1 3" oder "1,3" prüfen. Ausgabe: eindeutige Nummern
+wizard_parse_selection() {
+    local input="${1//,/ }"
+    local max="$2"
+    local n
+    local result=()
+    for n in $input; do
+        if ! [[ "$n" =~ ^[0-9]+$ ]] || (( n < 1 || n > max )); then
+            return 1
+        fi
+        [[ " ${result[*]} " == *" $n "* ]] || result+=("$n")
+    done
+    (( ${#result[@]} > 0 )) || return 1
+    echo "${result[@]}"
+}
+
+# Text in einfache Anführungszeichen setzen (für die Konfigurationsdatei)
+wizard_quote() {
+    local s="${1//\'/\'\\\'\'}"
+    printf "'%s'" "$s"
+}
+
+# Namensvorschlag für eine Backup-Quelle. Ausgabe: "Name Basis-Dateiname"
+wizard_suggest_names() {
+    local mp="$1"
+    local name base part
+    case "$mp" in
+        /)              name="System"; base="backup-root" ;;
+        /boot/efi|/efi) name="EFI";    base="backup-efi" ;;
+        /boot)          name="Boot";   base="backup-boot" ;;
+        /home)          name="Home";   base="backup-home" ;;
+        *)
+            part=$(basename "$mp")
+            part=$(printf '%s' "$part" | tr -c 'A-Za-z0-9_-' '-')
+            name="${part^^}"
+            base="backup-${part,,}"
+            ;;
+    esac
+    echo "$name $base"
+}
+
+# --- Schritt 1: Backup-Quellen ---
+wizard_select_sources() {
+    echo ""
+    echo -e "${GREEN}=== Schritt 1/6: Was soll gesichert werden? ===${NC}"
+
+    if (( ${#BACKUP_PARAMETERS[@]} > 0 )); then
+        echo -e "${BLUE}Aktuell konfiguriert:${NC}"
+        local k
+        for k in $(printf '%s\n' "${!BACKUP_PARAMETERS[@]}" | sort); do
+            echo "  - $k: ${BACKUP_PARAMETERS[$k]}"
+        done
+        if wizard_yes_no "Diese Auswahl beibehalten?" "j"; then
+            for k in "${!BACKUP_PARAMETERS[@]}"; do
+                WZ_PARAMS["$k"]="${BACKUP_PARAMETERS[$k]}"
+            done
+            return 0
+        fi
+    fi
+
+    # Gemountete Dateisysteme sammeln (pro Gerät nur einmal, z.B. bei btrfs-Subvolumes)
+    local -a mps=() devs=() fstypes=()
+    local -A seen=()
+    local target source fstype dev
+    while read -r target source fstype; do
+        target=$(printf '%b' "$target")
+        source=$(printf '%b' "$source")
+        dev="${source%%\[*}"
+        [[ "$target" == /tmp/fsa/* ]] && continue
+        [[ "$dev" == /dev/* ]] || continue
+        [[ -n "${seen[$dev]:-}" ]] && continue
+        seen[$dev]=1
+        mps+=("$target"); devs+=("$dev"); fstypes+=("$fstype")
+    done < <(findmnt -rn -o TARGET,SOURCE,FSTYPE -t "$WIZARD_SOURCE_FSTYPES" 2>/dev/null)
+
+    if (( ${#mps[@]} == 0 )); then
+        echo -e "${RED}Keine unterstützten gemounteten Dateisysteme gefunden.${NC}"
+        return 1
+    fi
+
+    echo "Gefundene Dateisysteme:"
+    # Umlaute belegen 2 Bytes, daher Breite +1 bei GERÄT und GRÖSSE
+    printf "  %-3s %-28s %-19s %-7s %-9s %s\n" "Nr" "MOUNT-POINT" "GERÄT" "TYP" "GRÖSSE" "BELEGT"
+    local i size used defaults=()
+    for i in "${!mps[@]}"; do
+        read -r size used < <(df -h --output=size,used "${mps[$i]}" 2>/dev/null | tail -n1)
+        printf "  %-3s %-28s %-18s %-7s %-8s %s\n" "$((i + 1))" "${mps[$i]}" "${devs[$i]}" "${fstypes[$i]}" "${size:--}" "${used:--}"
+        [[ "${mps[$i]}" == "/" || "${mps[$i]}" == "/boot/efi" || "${mps[$i]}" == "/efi" || "${mps[$i]}" == "/boot" ]] && defaults+=("$((i + 1))")
+    done
+    echo -e "${YELLOW}Hinweis: Externe Backup-Laufwerke hier NICHT auswählen.${NC}"
+
+    local selection
+    while true; do
+        selection=$(wizard_ask "Nummern der zu sichernden Dateisysteme (z.B. 1 2)" "${defaults[*]}")
+        selection=$(wizard_parse_selection "$selection" "${#mps[@]}") && break
+        echo -e "${YELLOW}  Ungültige Auswahl. Bitte Nummern aus der Liste eingeben.${NC}"
+    done
+
+    local n mp name base suggested used_bases=" "
+    for n in $selection; do
+        mp="${mps[$((n - 1))]}"
+        if [[ "$mp" == *:* ]]; then
+            echo -e "${RED}  Mount-Point mit ':' wird nicht unterstützt: $mp${NC}"
+            continue
+        fi
+        read -r name base <<< "$(wizard_suggest_names "$mp")"
+        echo -e "${BLUE}Quelle: $mp${NC}"
+        while true; do
+            suggested=$(wizard_ask "  Name für dieses Backup" "$name")
+            if [[ "$suggested" =~ ^[A-Za-z0-9_.-]+$ ]] && [[ -z "${WZ_PARAMS[$suggested]:-}" ]]; then
+                name="$suggested"; break
+            fi
+            echo -e "${YELLOW}  Nur Buchstaben, Zahlen, '.', '_' und '-' erlaubt und Name muss eindeutig sein.${NC}"
+        done
+        while true; do
+            suggested=$(wizard_ask "  Basis-Dateiname" "$base")
+            if [[ "$suggested" =~ ^[A-Za-z0-9_.-]+$ ]] && [[ "$used_bases" != *" $suggested "* ]]; then
+                base="$suggested"; break
+            fi
+            echo -e "${YELLOW}  Nur Buchstaben, Zahlen, '.', '_' und '-' erlaubt und Dateiname muss eindeutig sein.${NC}"
+        done
+        used_bases+="$base "
+        WZ_PARAMS["$name"]="$base:$mp"
+        WZ_SOURCE_DEVS+=("${devs[$((n - 1))]}")
+    done
+
+    (( ${#WZ_PARAMS[@]} > 0 ))
+}
+
+# --- Schritt 2: Backup-Ziele ---
+wizard_select_targets() {
+    echo ""
+    echo -e "${GREEN}=== Schritt 2/6: Wohin soll gesichert werden? ===${NC}"
+    echo "Sie können mehrere Ziele wählen. Das Script rotiert dann automatisch und"
+    echo "verwendet jeweils das verfügbare Ziel mit dem ältesten Backup."
+
+    if (( ${#BACKUP_DRIVE_UUIDS[@]} > 0 )); then
+        echo -e "${BLUE}Aktuell konfiguriert:${NC}"
+        printf '  - %s\n' "${BACKUP_DRIVE_UUIDS[@]}"
+        if wizard_yes_no "Diese Ziele beibehalten?" "j"; then
+            WZ_TARGETS=("${BACKUP_DRIVE_UUIDS[@]}")
+            return 0
+        fi
+    fi
+
+    local -a ids=() descs=()
+    local source target fstype
+
+    # Netzwerk-Laufwerke
+    while read -r source target fstype; do
+        source=$(printf '%b' "$source")
+        target=$(printf '%b' "$target")
+        ids+=("$source")
+        descs+=("Netzwerk ($fstype) gemountet unter $target")
+    done < <(findmnt -rn -t "$WIZARD_NETWORK_FSTYPES" -o SOURCE,TARGET,FSTYPE 2>/dev/null)
+
+    # Lokale Partitionen (ohne die gewählten Quellen)
+    local -A disk_info=()
+    local line NAME UUID LABEL SIZE FSTYPE MODEL TRAN MOUNTPOINT TYPE PKNAME
+    local -a rows=()
+    while IFS= read -r line; do
+        rows+=("$line")
+    done < <(lsblk -P -p -o NAME,UUID,LABEL,SIZE,FSTYPE,MODEL,TRAN,MOUNTPOINT,TYPE,PKNAME 2>/dev/null)
+
+    local pass
+    for pass in disks parts; do
+        for line in "${rows[@]}"; do
+            NAME="" UUID="" LABEL="" SIZE="" FSTYPE="" MODEL="" TRAN="" MOUNTPOINT="" TYPE="" PKNAME=""
+            while [[ $line =~ ^[[:space:]]*([A-Z:]+)=\"([^\"]*)\"(.*)$ ]]; do
+                case "${BASH_REMATCH[1]}" in
+                    NAME) NAME="${BASH_REMATCH[2]}" ;;
+                    UUID) UUID="${BASH_REMATCH[2]}" ;;
+                    LABEL) LABEL="${BASH_REMATCH[2]}" ;;
+                    SIZE) SIZE="${BASH_REMATCH[2]}" ;;
+                    FSTYPE) FSTYPE="${BASH_REMATCH[2]}" ;;
+                    MODEL) MODEL="${BASH_REMATCH[2]}" ;;
+                    TRAN) TRAN="${BASH_REMATCH[2]}" ;;
+                    MOUNTPOINT) MOUNTPOINT="${BASH_REMATCH[2]}" ;;
+                    TYPE) TYPE="${BASH_REMATCH[2]}" ;;
+                    PKNAME) PKNAME="${BASH_REMATCH[2]}" ;;
+                esac
+                line="${BASH_REMATCH[3]}"
+            done
+            if [[ "$pass" == disks ]]; then
+                [[ "$TYPE" == disk ]] && disk_info["$NAME"]="$(echo "$MODEL ${TRAN:+($TRAN)}" | xargs 2>/dev/null)"
+                continue
+            fi
+            [[ -z "$UUID" ]] && continue
+            case "$FSTYPE" in swap|crypto_LUKS|LVM2_member|linux_raid_member|"") continue ;; esac
+            [[ " ${WZ_SOURCE_DEVS[*]} " == *" $NAME "* ]] && continue
+            [[ "$MOUNTPOINT" == "/" || "$MOUNTPOINT" == "/boot/efi" ]] && continue
+            ids+=("$UUID")
+            descs+=("Lokal $NAME, $SIZE, $FSTYPE${LABEL:+, Label '$LABEL'}${disk_info[$PKNAME]:+, ${disk_info[$PKNAME]}}, ${MOUNTPOINT:-nicht gemountet}")
+        done
+    done
+
+    if (( ${#ids[@]} > 0 )); then
+        echo "Gefundene mögliche Ziele:"
+        local i
+        for i in "${!ids[@]}"; do
+            printf "  %-3s %s\n" "$((i + 1))" "${ids[$i]}"
+            printf "      %s\n" "${descs[$i]}"
+        done
+    else
+        echo -e "${YELLOW}Keine möglichen Ziele gefunden (Laufwerk anschliessen oder Netzwerk-Laufwerk mounten).${NC}"
+    fi
+    echo -e "${YELLOW}Hinweis: Netzwerk-Laufwerke müssen beim Backup bereits gemountet sein.${NC}"
+
+    local input selection n
+    while true; do
+        input=$(wizard_ask "Nummern der Ziele (z.B. 1 2), 'm' für manuelle Eingabe")
+        if [[ "${input,,}" == m* ]]; then
+            input="${input#[mM]}"
+            local manual
+            while true; do
+                manual=$(wizard_ask "  UUID, //server/share, server:/pfad oder /mount/point (leer = fertig)")
+                [[ -z "$manual" ]] && break
+                if [[ "$manual" =~ ^[A-Za-z0-9-]+$ || "$manual" == //?*/?* || "$manual" == ?*:/* || "$manual" == /?* ]]; then
+                    WZ_TARGETS+=("$manual")
+                else
+                    echo -e "${YELLOW}  Format nicht erkannt.${NC}"
+                fi
+            done
+        fi
+        if [[ -n "${input// /}" ]]; then
+            if selection=$(wizard_parse_selection "$input" "${#ids[@]}"); then
+                for n in $selection; do WZ_TARGETS+=("${ids[$((n - 1))]}"); done
+            else
+                echo -e "${YELLOW}  Ungültige Auswahl.${NC}"
+                continue
+            fi
+        fi
+        (( ${#WZ_TARGETS[@]} > 0 )) && break
+        echo -e "${YELLOW}  Mindestens ein Ziel ist erforderlich.${NC}"
+    done
+}
+
+# --- Schritt 3: Versionierung, Komprimierung und Log ---
+wizard_select_options() {
+    echo ""
+    echo -e "${GREEN}=== Schritt 3/6: Versionen, Komprimierung und Log ===${NC}"
+    echo "Alte Versionen werden erst nach einem erfolgreichen neuen Backup gelöscht."
+    echo "Auf dem Ziel muss daher Platz für eine Version mehr vorhanden sein."
+    WZ_VERSIONS=$(wizard_number "Anzahl Versionen pro Backup behalten" "${VERSIONS_TO_KEEP:-1}" 1 99)
+    WZ_ZSTD=$(wizard_number "ZSTD-Komprimierungslevel (3 = Standard, höher = kleiner aber langsamer)" "${ZSTD_COMPRESSION_VALUE:-3}" 1 22)
+    WZ_LOG=$(wizard_ask "Log-Datei" "${BACKUP_LOG:-/var/log/fsarchiver-bkp.log}")
+}
+
+# --- Schritt 4: Verschlüsselung ---
+wizard_select_encryption() {
+    echo ""
+    echo -e "${GREEN}=== Schritt 4/6: Verschlüsselung ===${NC}"
+    local default="n"
+    [[ -n "${PASSWORD_FILE:-}" ]] && default="j"
+    WZ_PASSWORD_FILE=""
+
+    if ! wizard_yes_no "Backups verschlüsseln?" "$default"; then
+        return 0
+    fi
+
+    local pf pw1 pw2
+    pf=$(wizard_ask "Pfad der Passwort-Datei (nur für root lesbar)" "${PASSWORD_FILE:-/root/.fsarchiver-backup.pass}")
+
+    if [[ -f "$pf" ]]; then
+        local len
+        len=$(tr -d '\n' < "$pf" | wc -c)
+        if (( len < 6 || len > 64 )); then
+            echo -e "${RED}  Das Passwort in $pf muss 6 bis 64 Zeichen lang sein (aktuell: $len).${NC}"
+        else
+            echo -e "${GREEN}  ✓ Vorhandene Passwort-Datei wird verwendet${NC}"
+        fi
+        chmod 600 "$pf" 2>/dev/null
+    elif wizard_yes_no "Datei existiert nicht. Jetzt Passwort festlegen?" "j"; then
+        while true; do
+            read -r -s -p "$(echo -e "${BLUE}?${NC} Passwort (6-64 Zeichen): ")" pw1 </dev/tty; echo
+            read -r -s -p "$(echo -e "${BLUE}?${NC} Passwort wiederholen: ")" pw2 </dev/tty; echo
+            if [[ "$pw1" != "$pw2" ]]; then
+                echo -e "${YELLOW}  Die Passwörter stimmen nicht überein.${NC}"
+            elif (( ${#pw1} < 6 || ${#pw1} > 64 )); then
+                echo -e "${YELLOW}  Das Passwort muss 6 bis 64 Zeichen lang sein.${NC}"
+            else
+                break
+            fi
+        done
+        mkdir -p -m 700 "$(dirname "$pf")"
+        ( umask 077; printf '%s' "$pw1" > "$pf" )
+        unset pw1 pw2
+        echo -e "${GREEN}  ✓ Passwort-Datei erstellt: $pf${NC}"
+        echo -e "${YELLOW}  WICHTIG: Bewahren Sie das Passwort zusätzlich sicher auf (z.B. Passwort-Manager).${NC}"
+        echo -e "${YELLOW}  Ohne Passwort ist keine Wiederherstellung möglich!${NC}"
+    else
+        echo -e "${YELLOW}  Die Datei muss vor dem ersten Backup erstellt werden.${NC}"
+    fi
+    WZ_PASSWORD_FILE="$pf"
+}
+
+# --- Schritt 5: E-Mail ---
+wizard_select_mail() {
+    echo ""
+    echo -e "${GREEN}=== Schritt 5/6: E-Mail-Benachrichtigungen ===${NC}"
+    local default="n"
+    [[ "${MAIL_ENABLED:-false}" == true ]] && default="j"
+    WZ_MAIL_ENABLED=false
+    WZ_MAIL_FROM="${MAIL_FROM:-}"
+    WZ_MAIL_TO="${MAIL_TO:-}"
+
+    if ! wizard_yes_no "E-Mail-Benachrichtigungen über ssmtp aktivieren?" "$default"; then
+        return 0
+    fi
+
+    if ! check_ssmtp_configuration; then
+        echo -e "${YELLOW}  E-Mails funktionieren erst, wenn ssmtp eingerichtet ist.${NC}"
+        echo -e "${YELLOW}  Solange ssmtp fehlt, bricht das Backup mit einem Hinweis ab.${NC}"
+        wizard_yes_no "Trotzdem aktivieren?" "n" || return 0
+    fi
+
+    WZ_MAIL_ENABLED=true
+    while true; do
+        WZ_MAIL_TO=$(wizard_ask "Empfänger-Adresse" "$WZ_MAIL_TO")
+        [[ "$WZ_MAIL_TO" == ?*@?*.?* ]] && break
+        echo -e "${YELLOW}  Bitte eine gültige E-Mail-Adresse eingeben.${NC}"
+    done
+    WZ_MAIL_FROM=$(wizard_ask "Absender (Name <adresse>)" "${WZ_MAIL_FROM:-fsarchiver-backup <root@$(hostname -f 2>/dev/null || hostname)>}")
+
+    if command -v ssmtp &>/dev/null && wizard_yes_no "Test-E-Mail senden?" "n"; then
+        local MAIL_ENABLED=true MAIL_TO="$WZ_MAIL_TO" MAIL_FROM="$WZ_MAIL_FROM"
+        send_mail "[TEST] fsarchiver-Backup auf $(hostname)" "Dies ist eine Test-E-Mail des Konfigurations-Assistenten."
+    fi
+}
+
+# --- Schritt 6: Zusammenfassung und Speichern ---
+wizard_write_config() {
+    local file="$1"
+    local dir tmp k t
+    dir=$(dirname "$file")
+    mkdir -p "$dir" || return 1
+    tmp=$(mktemp "${dir}/.fsarchiver-backup.conf.XXXXXX") || return 1
+
+    {
+        echo "# Konfiguration für fsarchiver-full-backup-de.sh"
+        echo "# Erstellt vom Assistenten am $(date '+%d.%m.%Y %H:%M:%S') auf $(hostname)"
+        echo "# Ändern mit: sudo $SCRIPT_PATH --setup"
+        echo "#"
+        echo "# Diese Datei wird als Bash-Code eingelesen und darf nur für root"
+        echo "# beschreibbar sein. Weitere Standardwerte aus dem Script (z.B."
+        echo "# EXCLUDE_PATHS oder MAIL_BODY_*) können hier ebenfalls überschrieben werden."
+        echo ""
+        echo "# Zu sichernde Dateisysteme: [Name]='Basis-Dateiname:Mount-Point oder Gerätepfad'"
+        echo "declare -gA BACKUP_PARAMETERS=("
+        for k in $(printf '%s\n' "${!WZ_PARAMS[@]}" | sort); do
+            echo "    [$(wizard_quote "$k")]=$(wizard_quote "${WZ_PARAMS[$k]}")"
+        done
+        echo ")"
+        echo ""
+        echo "# Backup-Ziele: UUID, //server/share, server:/pfad oder /mount/point"
+        echo "BACKUP_DRIVE_UUIDS=("
+        for t in "${WZ_TARGETS[@]}"; do
+            echo "    $(wizard_quote "$t")"
+        done
+        echo ")"
+        echo ""
+        echo "VERSIONS_TO_KEEP=$WZ_VERSIONS"
+        echo "ZSTD_COMPRESSION_VALUE=$WZ_ZSTD"
+        echo "BACKUP_LOG=$(wizard_quote "$WZ_LOG")"
+        echo ""
+        echo "# Verschlüsselung (leer = keine Verschlüsselung)"
+        echo "PASSWORD_FILE=$(wizard_quote "$WZ_PASSWORD_FILE")"
+        echo ""
+        echo "# E-Mail-Benachrichtigungen"
+        echo "MAIL_ENABLED=$WZ_MAIL_ENABLED"
+        echo "MAIL_FROM=$(wizard_quote "$WZ_MAIL_FROM")"
+        echo "MAIL_TO=$(wizard_quote "$WZ_MAIL_TO")"
+    } > "$tmp" || { rm -f "$tmp"; return 1; }
+
+    chown root:root "$tmp" 2>/dev/null
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$file"
+}
+
+run_setup_wizard() {
+    if [[ ! -t 0 ]] && ! { : </dev/tty; } 2>/dev/null; then
+        echo -e "${RED}Der Assistent benötigt ein Terminal. Bitte interaktiv ausführen: sudo $SCRIPT_PATH --setup${NC}" >&2
+        return 1
+    fi
+
+    declare -gA WZ_PARAMS=()
+    WZ_TARGETS=()
+    WZ_SOURCE_DEVS=()
+
+    echo -e "${GREEN}========================================${NC}"
+    echo -e "${GREEN}KONFIGURATIONS-ASSISTENT${NC}"
+    echo -e "${GREEN}========================================${NC}"
+    echo "Konfigurationsdatei: $CONFIG_FILE"
+    [[ "$CONFIG_LOADED" == true ]] && echo "Die bestehenden Werte werden als Vorschlag angezeigt."
+    echo "Vorschläge in [Klammern] mit Enter übernehmen. Abbrechen mit CTRL+C."
+
+    wizard_select_sources || { echo -e "${RED}Keine Backup-Quelle gewählt. Abbruch.${NC}"; return 1; }
+    # Geräte bestehender Quellen ermitteln (damit sie nicht als Ziel angeboten werden)
+    if (( ${#WZ_SOURCE_DEVS[@]} == 0 )); then
+        local k b s
+        for k in "${!WZ_PARAMS[@]}"; do
+            IFS=':' read -r b s <<< "${WZ_PARAMS[$k]}"
+            if [[ "$s" == /dev/* ]]; then
+                WZ_SOURCE_DEVS+=("$s")
+            else
+                s=$(findmnt -n -f -o SOURCE --target "$s" 2>/dev/null)
+                WZ_SOURCE_DEVS+=("${s%%\[*}")
+            fi
+        done
+    fi
+    wizard_select_targets
+    wizard_select_options
+    wizard_select_encryption
+    wizard_select_mail
+
+    echo ""
+    echo -e "${GREEN}=== Schritt 6/6: Zusammenfassung ===${NC}"
+    local k t
+    echo "Backup-Quellen:"
+    for k in $(printf '%s\n' "${!WZ_PARAMS[@]}" | sort); do
+        echo "  - $k: ${WZ_PARAMS[$k]}"
+    done
+    echo "Backup-Ziele:"
+    for t in "${WZ_TARGETS[@]}"; do echo "  - $t"; done
+    echo "Versionen:       $WZ_VERSIONS"
+    echo "Komprimierung:   zstd Level $WZ_ZSTD"
+    echo "Log-Datei:       $WZ_LOG"
+    echo "Verschlüsselung: ${WZ_PASSWORD_FILE:-nein}"
+    if [[ "$WZ_MAIL_ENABLED" == true ]]; then
+        echo "E-Mail:          $WZ_MAIL_FROM -> $WZ_MAIL_TO"
+    else
+        echo "E-Mail:          deaktiviert"
+    fi
+    echo ""
+
+    if ! wizard_yes_no "Konfiguration in $CONFIG_FILE speichern?" "j"; then
+        echo -e "${YELLOW}Nicht gespeichert.${NC}"
+        return 1
+    fi
+
+    if ! wizard_write_config "$CONFIG_FILE"; then
+        echo -e "${RED}Fehler beim Schreiben von $CONFIG_FILE${NC}"
+        return 1
+    fi
+    echo -e "${GREEN}✓ Konfiguration gespeichert: $CONFIG_FILE${NC}"
+    echo ""
+    echo -e "${BLUE}Tipp für automatische Backups (Beispiel: täglich um 02:30 Uhr):${NC}"
+    local cron_cmd="$SCRIPT_PATH"
+    [[ "$CONFIG_FILE" != "/etc/fsarchiver-backup.conf" ]] && cron_cmd+=" --config $CONFIG_FILE"
+    echo "  echo '30 2 * * * root $cron_cmd >/dev/null 2>&1' | sudo tee /etc/cron.d/fsarchiver-backup"
+    echo ""
+    return 0
+}
+
+# Konfigurationsdatei vor dem Einlesen prüfen (wird als root ausgeführt!)
+check_config_file_permissions() {
+    local file="$1"
+    local owner perms
+    owner=$(stat -c %u "$file" 2>/dev/null)
+    perms=$(stat -c %a "$file" 2>/dev/null)
+    if [[ "$owner" != "0" ]]; then
+        echo -e "${RED}FEHLER: $file gehört nicht root. Aus Sicherheitsgründen wird sie nicht eingelesen.${NC}" >&2
+        echo -e "${YELLOW}Lösung: sudo chown root:root $file${NC}" >&2
+        return 1
+    fi
+    if (( 8#$perms & 8#022 )); then
+        echo -e "${RED}FEHLER: $file ist für Gruppe oder andere beschreibbar. Aus Sicherheitsgründen wird sie nicht eingelesen.${NC}" >&2
+        echo -e "${YELLOW}Lösung: sudo chmod 600 $file${NC}" >&2
+        return 1
+    fi
+    return 0
+}
+
+# Geladene Konfiguration auf Vollständigkeit prüfen
+validate_config() {
+    local errors=()
+    local k
+
+    if (( ${#BACKUP_PARAMETERS[@]} == 0 )); then
+        errors+=("Keine Backup-Quellen konfiguriert (BACKUP_PARAMETERS)")
+    fi
+    for k in "${!BACKUP_PARAMETERS[@]}"; do
+        if ! [[ "${BACKUP_PARAMETERS[$k]}" =~ ^[A-Za-z0-9._-]+:/ ]]; then
+            errors+=("Ungültiger Eintrag BACKUP_PARAMETERS[$k]='${BACKUP_PARAMETERS[$k]}' (erwartet: basis-name:/pfad)")
+        fi
+    done
+    if (( ${#BACKUP_DRIVE_UUIDS[@]} == 0 )); then
+        errors+=("Keine Backup-Ziele konfiguriert (BACKUP_DRIVE_UUIDS)")
+    fi
+    if ! [[ "$VERSIONS_TO_KEEP" =~ ^[1-9][0-9]*$ ]]; then
+        errors+=("VERSIONS_TO_KEEP muss eine Zahl ab 1 sein (aktuell: '$VERSIONS_TO_KEEP')")
+    fi
+    if ! [[ "$ZSTD_COMPRESSION_VALUE" =~ ^[0-9]+$ ]] || (( ZSTD_COMPRESSION_VALUE < 1 || ZSTD_COMPRESSION_VALUE > 22 )); then
+        errors+=("ZSTD_COMPRESSION_VALUE muss zwischen 1 und 22 liegen (aktuell: '$ZSTD_COMPRESSION_VALUE')")
+    fi
+    if [[ -z "$BACKUP_LOG" ]]; then
+        errors+=("BACKUP_LOG ist leer")
+    fi
+    if [[ "$MAIL_ENABLED" == true && -z "$MAIL_TO" ]]; then
+        errors+=("MAIL_ENABLED=true, aber MAIL_TO ist leer")
+    fi
+
+    if (( ${#errors[@]} > 0 )); then
+        echo -e "${RED}Die Konfiguration ist unvollständig oder fehlerhaft ($CONFIG_FILE):${NC}" >&2
+        printf '  - %s\n' "${errors[@]}" >&2
+        echo -e "${YELLOW}Korrigieren mit: sudo $SCRIPT_PATH --setup${NC}" >&2
+        return 1
+    fi
+    return 0
+}
+
+#####################################################################
+# KONFIGURATION LADEN ODER ASSISTENT STARTEN
+#####################################################################
+
+CONFIG_LOADED=false
+if [[ -f "$CONFIG_FILE" ]]; then
+    check_config_file_permissions "$CONFIG_FILE" || exit 1
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+    CONFIG_LOADED=true
+fi
+
+if [[ "$RUN_SETUP" == true ]]; then
+    run_setup_wizard || exit 1
+    # shellcheck source=/dev/null
+    source "$CONFIG_FILE"
+    wizard_yes_no "Backup jetzt starten?" "n" || exit 0
+elif [[ "$CONFIG_LOADED" == false ]]; then
+    echo -e "${YELLOW}Keine Konfiguration gefunden: $CONFIG_FILE${NC}"
+    if [[ -t 0 && -t 1 ]]; then
+        if wizard_yes_no "Konfigurations-Assistent jetzt starten?" "j"; then
+            run_setup_wizard || exit 1
+            # shellcheck source=/dev/null
+            source "$CONFIG_FILE"
+            wizard_yes_no "Backup jetzt starten?" "n" || exit 0
+        else
+            echo "Den Assistenten später starten mit: sudo $SCRIPT_PATH --setup"
+            exit 1
+        fi
+    else
+        echo -e "${RED}Nicht-interaktiver Aufruf (z.B. cron). Bitte zuerst einmalig ausführen:${NC}"
+        echo "  sudo $SCRIPT_PATH --setup"
+        exit 1
+    fi
+fi
+
+validate_config || exit 1
+
+# Signal Handler erst jetzt einrichten (der Assistent soll mit CTRL+C
+# ohne Abbruch-E-Mail beendet werden können)
+# Behandelt SIGINT (Ctrl+C), SIGTERM (Beendigung), und SIGHUP (Terminal closed)
+trap 'cleanup_on_interrupt; send_interrupted_mail_and_exit' SIGINT SIGTERM SIGHUP
+
+# SSMTP-Konfiguration prüfen (nur wenn E-Mail-Benachrichtigungen aktiviert sind)
+if [[ "$MAIL_ENABLED" == true ]]; then
+    if ! check_ssmtp_configuration; then
+        echo -e "${RED}Kritischer Fehler: E-Mail ist aktiviert, aber ssmtp ist nicht ordnungsgemäss eingerichtet.${NC}"
+        echo -e "${RED}Entweder ssmtp einrichten oder E-Mail im Assistenten deaktivieren: sudo $SCRIPT_PATH --setup${NC}"
+        exit 1
+    fi
+else
+    echo -e "${YELLOW}ℹ E-Mail-Benachrichtigungen deaktiviert${NC}"
 fi
 
 #####################################################################
@@ -757,55 +1409,57 @@ cleanup_old_backups() {
 
 show_available_drives() {
     echo -e "${YELLOW}Verfügbare Laufwerke zur Backup-Konfiguration:${NC}"
-    echo -e "${BLUE}Verwenden Sie folgenden Befehl um alle lokalen Laufwerke anzuzeigen:${NC}"
-    echo "lsblk -o NAME,UUID,LABEL,SIZE,VENDOR,MODEL,MOUNTPOINT"
+    echo -e "${BLUE}Lokale Laufwerke (Befehl: lsblk -o NAME,UUID,LABEL,SIZE,VENDOR,MODEL,MOUNTPOINT):${NC}"
     echo ""
-    echo -e "${BLUE}Verwenden Sie folgenden Befehl um alle Netzwerk-Laufwerke anzuzeigen:${NC}"
-    echo "findmnt -t nfs,nfs4,cifs -o TARGET,SOURCE,FSTYPE,OPTIONS"
-    echo ""
-    echo -e "${BLUE}Formatierte Ausgabe der verfügbaren lokalen Laufwerke:${NC}"
-    
-    # Header
-    printf "%-36s | %-12s | %-8s | %-8s | %-12s | %-20s | %s\n" "UUID" "LABEL" "NAME" "SIZE GB" "VENDOR" "MODEL" "MOUNTPOINT"
-    printf "%s\n" "$(printf '=%.0s' {1..120})"
-    
-    # Laufwerke auflisten mit formatierter Ausgabe
+
+    printf "%-36s | %-12s | %-10s | %-8s | %-25s | %s\n" "UUID" "LABEL" "NAME" "SIZE" "MODELL" "MOUNTPOINT"
+    printf '=%.0s' {1..120}; echo
+
+    # lsblk -P liefert KEY="wert" Paare. Damit funktionieren auch leere Felder
+    # und Werte mit Leerzeichen (z.B. "SSD 980 PRO 1TB") korrekt.
+    local line NAME UUID LABEL SIZE VENDOR MODEL MOUNTPOINT
     while IFS= read -r line; do
-        if [[ $line =~ ^[├└│]?─?([a-zA-Z0-9]+)[[:space:]]+([a-f0-9-]*)[[:space:]]*([^[:space:]]*)[[:space:]]*([0-9.,]+[KMGT]?)[[:space:]]*([^[:space:]]*)[[:space:]]*([^[:space:]]*)[[:space:]]*(.*)$ ]]; then
-            name="${BASH_REMATCH[1]}"
-            uuid="${BASH_REMATCH[2]}"
-            label="${BASH_REMATCH[3]}"
-            size="${BASH_REMATCH[4]}"
-            vendor="${BASH_REMATCH[5]}"
-            model="${BASH_REMATCH[6]}"
-            mountpoint="${BASH_REMATCH[7]}"
-            
-            # Konvertiere Grösse zu GB wenn möglich
-            if [[ $size =~ ^([0-9.,]+)([KMGT])$ ]]; then
-                num="${BASH_REMATCH[1]//,/.}"
-                unit="${BASH_REMATCH[2]}"
-                case $unit in
-                    K) size_gb=$(echo "scale=1; $num / 1024 / 1024" | bc -l 2>/dev/null || echo "$size") ;;
-                    M) size_gb=$(echo "scale=1; $num / 1024" | bc -l 2>/dev/null || echo "$size") ;;
-                    G) size_gb="$num" ;;
-                    T) size_gb=$(echo "scale=1; $num * 1024" | bc -l 2>/dev/null || echo "$size") ;;
-                    *) size_gb="$size" ;;
-                esac
-            else
-                size_gb="$size"
-            fi
-            
-            # Nur Zeilen mit UUID anzeigen (echte Partitionen)
-            if [[ -n "$uuid" && "$uuid" != "-" ]]; then
-                printf "%-36s | %-12s | %-8s | %-8s | %-12s | %-20s | %s\n" \
-                    "$uuid" "$label" "$name" "$size_gb" "$vendor" "$model" "$mountpoint"
-            fi
-        fi
-    done < <(lsblk -o NAME,UUID,LABEL,SIZE,VENDOR,MODEL,MOUNTPOINT 2>/dev/null)
-    
+        NAME="" UUID="" LABEL="" SIZE="" VENDOR="" MODEL="" MOUNTPOINT=""
+        while [[ $line =~ ^[[:space:]]*([A-Z]+)=\"([^\"]*)\"(.*)$ ]]; do
+            case "${BASH_REMATCH[1]}" in
+                NAME) NAME="${BASH_REMATCH[2]}" ;;
+                UUID) UUID="${BASH_REMATCH[2]}" ;;
+                LABEL) LABEL="${BASH_REMATCH[2]}" ;;
+                SIZE) SIZE="${BASH_REMATCH[2]}" ;;
+                VENDOR) VENDOR="${BASH_REMATCH[2]}" ;;
+                MODEL) MODEL="${BASH_REMATCH[2]}" ;;
+                MOUNTPOINT) MOUNTPOINT="${BASH_REMATCH[2]}" ;;
+            esac
+            line="${BASH_REMATCH[3]}"
+        done
+        # Nur Zeilen mit UUID anzeigen (echte Partitionen/Dateisysteme)
+        [[ -z "$UUID" ]] && continue
+        local model_info
+        model_info="$(echo "$VENDOR $MODEL" | xargs 2>/dev/null)"
+        printf "%-36s | %-12s | %-10s | %-8s | %-25s | %s\n" \
+            "$UUID" "${LABEL:--}" "$NAME" "$SIZE" "${model_info:--}" "${MOUNTPOINT:--}"
+    done < <(lsblk -P -o NAME,UUID,LABEL,SIZE,VENDOR,MODEL,MOUNTPOINT 2>/dev/null)
+
     echo ""
-    echo -e "${BLUE}Verfügbare Netzwerk-Laufwerke:${NC}"
-    findmnt -t nfs,nfs4,cifs -o TARGET,SOURCE,FSTYPE,OPTIONS 2>/dev/null || echo "Keine Netzwerk-Laufwerke gemountet"
+    echo -e "${BLUE}Netzwerk-Laufwerke (Befehl: findmnt -t nfs,nfs4,cifs,smb3 -o TARGET,SOURCE,FSTYPE):${NC}"
+    local net_found=false source target fstype
+    while read -r source target fstype; do
+        net_found=true
+        source=$(printf '%b' "$source")
+        target=$(printf '%b' "$target")
+        printf "  %-35s -> %-25s (%s)\n" "$source" "$target" "$fstype"
+    done < <(findmnt -rn -t nfs,nfs4,cifs,smb3 -o SOURCE,TARGET,FSTYPE 2>/dev/null)
+
+    if [[ "$net_found" == false ]]; then
+        echo "  Keine Netzwerk-Laufwerke gemountet"
+    else
+        echo ""
+        echo -e "${YELLOW}Zum Verwenden 'sudo $SCRIPT_PATH --setup' ausführen oder diese Zeile(n)${NC}"
+        echo -e "${YELLOW}in BACKUP_DRIVE_UUIDS in $CONFIG_FILE eintragen:${NC}"
+        while read -r source target fstype; do
+            printf '    "%s"   # %s\n' "$(printf '%b' "$source")" "$(printf '%b' "$target")"
+        done < <(findmnt -rn -t nfs,nfs4,cifs,smb3 -o SOURCE,TARGET,FSTYPE 2>/dev/null)
+    fi
 }
 
 # Funktion um Gerätepfad für einen Mount-Point zu ermitteln
@@ -819,71 +1473,110 @@ get_device_path() {
         return 1
     fi
     
-    findmnt -no SOURCE "$mount_point"
+    # -f: nur das Dateisystem, das genau diesen Pfad enthält (keine Unter-Mounts)
+    # Bei btrfs liefert findmnt z.B. "/dev/sda2[/@]" - das Subvolume-Suffix wird entfernt
+    local source
+    source=$(findmnt -n -f -o SOURCE --target "$mount_point" 2>/dev/null)
+    echo "${source%%\[*}"
 }
 
-# Funktion um Backup-Laufwerk anhand der UUID oder Netzwerk-Pfad zu finden
+# Hilfsfunktion: Netzwerk-Pfad normalisieren für robusten Vergleich
+# - abschliessende Schrägstriche entfernen ("server:/share/" == "server:/share")
+# - Servername in Kleinbuchstaben (Hostnamen sind nicht case-sensitive)
+normalize_network_path() {
+    local path="$1"
+    while [[ "$path" == */ && "$path" != "/" && "$path" != *":/" ]]; do
+        path="${path%/}"
+    done
+    if [[ "$path" == //* ]]; then
+        # SMB/CIFS: //server/share
+        local rest="${path#//}"
+        local server="${rest%%/*}"
+        local share="${rest#*/}"
+        [[ "$share" == "$rest" ]] && share=""
+        path="//${server,,}/${share}"
+        path="${path%/}"
+    elif [[ "$path" == *:* ]]; then
+        # NFS: server:/pfad
+        local server="${path%%:*}"
+        path="${server,,}:${path#*:}"
+    fi
+    printf "%s" "$path"
+}
+
+# Funktion um Backup-Laufwerk anhand der UUID, Netzwerk-Pfad oder Mount-Point zu finden
 find_backup_drive_by_uuid() {
     local identifier="$1"
-    
-    # Prüfen ob es sich um einen Netzwerk-Pfad handelt (enthält Schrägstriche)
-    if [[ "$identifier" == *"/"* ]]; then
-        # Netzwerk-Laufwerk: Suche nach Mount-Point für den Netzwerk-Pfad
-        local mount_point
-        mount_point=$(findmnt -n -o TARGET -S "$identifier" 2>/dev/null)
-        
-        if [[ -n "$mount_point" && -d "$mount_point" ]]; then
-            echo "$mount_point"
+
+    # 1) Mount-Point direkt angegeben (beginnt mit genau einem "/")
+    if [[ "$identifier" == /* && "$identifier" != //* ]]; then
+        local mp="${identifier%/}"
+        [[ -z "$mp" ]] && mp="/"
+        if [[ "$mp" == "/" ]]; then
+            echo -e "${RED}FEHLER: '/' ist als Backup-Ziel nicht erlaubt${NC}" >&2
+            return 1
+        fi
+        # Muss ein echter Mount-Point sein - sonst würde ins Root-Dateisystem geschrieben
+        if mountpoint -q "$mp" 2>/dev/null; then
+            echo "$mp"
             return 0
-        else
-            return 1
         fi
-    else
-        # Lokales Laufwerk: UUID-basierte Suche (ursprüngliche Logik)
-        local device_path=""
-        local mount_points=""
-        local best_mount_point=""
-        
-        # Suche nach dem Gerät mit der angegebenen UUID
-        device_path=$(blkid -U "$identifier" 2>/dev/null)
-        
-        if [[ -z "$device_path" ]]; then
-            return 1
-        fi
-        
-        # Alle Mount-Points für das Gerät finden
-        mount_points=$(findmnt -n -o TARGET "$device_path" 2>/dev/null | tr '\n' ' ')
-        
-        if [[ -z "$mount_points" ]]; then
-            return 1
-        fi
-        
-        # Den besten Mount-Point auswählen (bevorzuge reale Mount-Points über temporäre)
-        for mount_point in $mount_points; do
-            # Überspringe fsarchiver temporäre Mount-Points
-            if [[ "$mount_point" =~ ^/tmp/fsa/ ]]; then
-                continue
-            fi
-            
-            # Bevorzuge Mount-Points unter /media/, /mnt/, oder /run/media/
-            if [[ "$mount_point" =~ ^(/media/|/mnt/|/run/media/) ]]; then
-                best_mount_point="$mount_point"
-                break
-            fi
-            
-            # Falls kein bevorzugter Mount-Point gefunden wurde, verwende den ersten nicht-temporären
-            if [[ -z "$best_mount_point" ]]; then
-                best_mount_point="$mount_point"
-            fi
-        done
-        
-        if [[ -n "$best_mount_point" ]]; then
-            echo "$best_mount_point"
-            return 0
-        else
-            return 1
-        fi
+        echo -e "${YELLOW}  - Mount-Point $mp ist nicht gemountet${NC}" >&2
+        return 1
     fi
+
+    # 2) Netzwerk-Pfad (SMB "//server/share" oder NFS "server:/pfad")
+    if [[ "$identifier" == //* || "$identifier" == *:/* ]]; then
+        local wanted
+        wanted=$(normalize_network_path "$identifier")
+
+        local source target fstype
+        while read -r source target fstype; do
+            # findmnt -r kodiert Sonderzeichen (z.B. Leerzeichen als \x20)
+            source=$(printf '%b' "$source")
+            target=$(printf '%b' "$target")
+            if [[ "$(normalize_network_path "$source")" == "$wanted" ]]; then
+                if [[ -d "$target" ]]; then
+                    echo "$target"
+                    return 0
+                fi
+            fi
+        done < <(findmnt -rn -t nfs,nfs4,cifs,smb3 -o SOURCE,TARGET,FSTYPE 2>/dev/null)
+
+        echo -e "${YELLOW}  - Netzwerk-Pfad $identifier ist nicht gemountet${NC}" >&2
+        return 1
+    fi
+
+    # 3) Lokales Laufwerk: UUID-basierte Suche
+    local device_path=""
+    local best_mount_point=""
+
+    device_path=$(blkid -U "$identifier" 2>/dev/null)
+    if [[ -z "$device_path" ]]; then
+        echo -e "${YELLOW}  - UUID $identifier nicht gefunden (Laufwerk nicht angeschlossen?)${NC}" >&2
+        return 1
+    fi
+
+    # Alle Mount-Points für das Gerät finden (zeilenweise, damit Leerzeichen in Pfaden funktionieren)
+    local mount_point
+    while IFS= read -r mount_point; do
+        [[ -z "$mount_point" ]] && continue
+        # Überspringe fsarchiver temporäre Mount-Points
+        [[ "$mount_point" =~ ^/tmp/fsa/ ]] && continue
+        # Bevorzuge Mount-Points unter /media/, /mnt/, oder /run/media/
+        if [[ "$mount_point" =~ ^(/media/|/mnt/|/run/media/) ]]; then
+            best_mount_point="$mount_point"
+            break
+        fi
+        [[ -z "$best_mount_point" ]] && best_mount_point="$mount_point"
+    done < <(findmnt -n -o TARGET --source "$device_path" 2>/dev/null)
+
+    if [[ -n "$best_mount_point" ]]; then
+        echo "$best_mount_point"
+        return 0
+    fi
+    echo -e "${YELLOW}  - UUID $identifier gefunden ($device_path), aber nicht gemountet${NC}" >&2
+    return 1
 }
 
 # Funktion um das beste verfügbare Backup-Laufwerk zu finden
@@ -897,7 +1590,7 @@ find_best_backup_drive() {
     # Prüfen ob UUID-Array konfiguriert ist
     if [[ ${#BACKUP_DRIVE_UUIDS[@]} -eq 0 ]]; then
         echo -e "${RED}FEHLER: Keine Backup-Laufwerk UUIDs/Netzwerk-Pfade konfiguriert!${NC}" >&2
-        echo -e "${YELLOW}Bitte fügen Sie UUIDs oder Netzwerk-Pfade zu BACKUP_DRIVE_UUIDS Array hinzu.${NC}" >&2
+        echo -e "${YELLOW}Bitte Backup-Ziele konfigurieren: sudo $SCRIPT_PATH --setup${NC}" >&2
         echo "" >&2
         show_available_drives >&2
         return 1
@@ -1009,78 +1702,67 @@ validate_backup_drive() {
         return 1
     fi
     
-    # Prüfen ob es sich um ein Netzwerk-Laufwerk handelt
-    local fstype
-    fstype=$(findmnt -n -o FSTYPE "$backup_drive_path" 2>/dev/null)
+    local fstype mount_options
+    fstype=$(findmnt -n -f -o FSTYPE --target "$backup_drive_path" 2>/dev/null)
+    mount_options=$(findmnt -n -f -o OPTIONS --target "$backup_drive_path" 2>/dev/null)
     
     case "$fstype" in
-        "nfs"|"nfs4")
-            echo -e "${GREEN}✓ NFS-Netzwerk-Laufwerk erkannt${NC}"
+        nfs|nfs4|cifs|smb3)
+            local net_label="NFS"
+            [[ "$fstype" == "cifs" || "$fstype" == "smb3" ]] && net_label="CIFS/SMB"
+            echo -e "${GREEN}✓ $net_label-Netzwerk-Laufwerk erkannt ($fstype)${NC}"
             
-            # Teste Zugriff auf NFS-Laufwerk
-            if ! timeout 10 ls "$backup_drive_path" >/dev/null 2>&1; then
-                echo -e "${RED}FEHLER: NFS-Laufwerk nicht zugänglich oder Timeout${NC}"
+            # Teste Zugriff (timeout verhindert Hänger bei nicht erreichbarem Server)
+            if ! timeout 15 ls "$backup_drive_path" >/dev/null 2>&1; then
+                echo -e "${RED}FEHLER: $net_label-Laufwerk nicht zugänglich oder Timeout${NC}"
                 return 1
             fi
             
-            # Teste Schreibberechtigung
+            # Teste Schreibberechtigung als root
             local test_file="$backup_drive_path/.backup-test-$$"
-            if timeout 10 touch "$test_file" 2>/dev/null; then
+            if timeout 15 touch "$test_file" 2>/dev/null; then
                 rm -f "$test_file" 2>/dev/null
-                echo -e "${GREEN}✓ NFS-Laufwerk ist beschreibbar${NC}"
+                echo -e "${GREEN}✓ $net_label-Laufwerk ist beschreibbar${NC}"
             else
-                echo -e "${RED}FEHLER: Keine Schreibberechtigung auf NFS-Laufwerk${NC}"
+                echo -e "${RED}FEHLER: Keine Schreibberechtigung auf $net_label-Laufwerk ($backup_drive_path)${NC}"
+                if [[ "$net_label" == "NFS" ]]; then
+                    echo -e "${YELLOW}Hinweis: Das Script läuft als root. Bei NFS wird root meist auf 'nobody' umgemappt (root_squash).${NC}"
+                    echo -e "${YELLOW}Lösung: Auf dem NAS für diesen Client 'no_root_squash' setzen oder dem Ziel-Ordner${NC}"
+                    echo -e "${YELLOW}Schreibrechte für den gemappten Benutzer geben.${NC}"
+                else
+                    echo -e "${YELLOW}Hinweis: Prüfen Sie die Mount-Optionen uid=/gid=/file_mode=/dir_mode= und die Freigabe-Rechte.${NC}"
+                fi
                 return 1
             fi
             
-            echo -e "${GREEN}✓ NFS-Backup-Laufwerk Validierung erfolgreich${NC}"
-            return 0
+            # Warnung bei soft-Mount (kann bei grossen Schreibvorgängen zu stillen Datenfehlern führen)
+            if [[ "$net_label" == "NFS" && ",$mount_options," == *",soft,"* ]]; then
+                echo -e "${YELLOW}⚠ Warnung: NFS ist mit 'soft' gemountet. Für Backups wird 'hard' empfohlen,${NC}"
+                echo -e "${YELLOW}  da 'soft' bei Netzwerk-Timeouts zu beschädigten Archiven führen kann.${NC}"
+            fi
             ;;
-        "cifs")
-            echo -e "${GREEN}✓ CIFS/SMB-Netzwerk-Laufwerk erkannt${NC}"
-            
-            # Teste Zugriff auf CIFS-Laufwerk
-            if ! timeout 10 ls "$backup_drive_path" >/dev/null 2>&1; then
-                echo -e "${RED}FEHLER: CIFS-Laufwerk nicht zugänglich oder Timeout${NC}"
-                return 1
-            fi
-            
-            # Teste Schreibberechtigung
-            local test_file="$backup_drive_path/.backup-test-$$"
-            if timeout 10 touch "$test_file" 2>/dev/null; then
-                rm -f "$test_file" 2>/dev/null
-                echo -e "${GREEN}✓ CIFS-Laufwerk ist beschreibbar${NC}"
-            else
-                echo -e "${RED}FEHLER: Keine Schreibberechtigung auf CIFS-Laufwerk${NC}"
-                return 1
-            fi
-            
-            echo -e "${GREEN}✓ CIFS-Backup-Laufwerk Validierung erfolgreich${NC}"
-            return 0
+        "")
+            echo -e "${RED}FEHLER: Dateisystem-Typ für $backup_drive_path konnte nicht ermittelt werden${NC}"
+            return 1
             ;;
         *)
-            # Lokales Laufwerk - ursprüngliche Validierung
-            echo -e "${GREEN}✓ Lokales Backup-Laufwerk erkannt${NC}"
+            echo -e "${GREEN}✓ Lokales Backup-Laufwerk erkannt ($fstype)${NC}"
             
             # UUID des Backup-Laufwerks ermitteln
-            local backup_drive_uuid
-            backup_drive_uuid=$(findmnt -n -o UUID "$backup_drive_path" 2>/dev/null)
+            local backup_drive_uuid device_path
+            backup_drive_uuid=$(findmnt -n -f -o UUID --target "$backup_drive_path" 2>/dev/null)
             
             if [[ -z "$backup_drive_uuid" ]]; then
-                echo -e "${RED}FEHLER: Konnte UUID des Backup-Laufwerks nicht ermitteln: $backup_drive_path${NC}"
-                echo -e "${YELLOW}Versuche alternative Methoden...${NC}"
-                
                 # Alternative: UUID über das gemountete Gerät ermitteln
-                local device_path
-                device_path=$(findmnt -n -o SOURCE "$backup_drive_path" 2>/dev/null)
+                device_path=$(get_device_path "$backup_drive_path")
                 if [[ -n "$device_path" ]]; then
                     backup_drive_uuid=$(blkid -s UUID -o value "$device_path" 2>/dev/null)
                 fi
                 
                 if [[ -z "$backup_drive_uuid" ]]; then
-                    echo -e "${RED}FEHLER: UUID konnte auch mit alternativen Methoden nicht ermittelt werden${NC}"
+                    echo -e "${RED}FEHLER: UUID des Backup-Laufwerks konnte nicht ermittelt werden${NC}"
                     echo -e "${YELLOW}Backup-Laufwerk-Pfad: $backup_drive_path${NC}"
-                    echo -e "${YELLOW}Gerätepfad: ${device_path:-'nicht gefunden'}${NC}"
+                    echo -e "${YELLOW}Gerätepfad: ${device_path:-nicht gefunden}${NC}"
                     return 1
                 fi
             fi
@@ -1088,28 +1770,48 @@ validate_backup_drive() {
             echo -e "${GREEN}✓ Backup-Laufwerk UUID: $backup_drive_uuid${NC}"
             
             # Prüfen ob eine der Quellen auf dem gleichen Laufwerk liegt
+            local name backup_file source source_uuid
             for name in "${!BACKUP_PARAMETERS[@]}"; do
                 IFS=':' read -r backup_file source <<< "${BACKUP_PARAMETERS[$name]}"
                 
-                if [[ $source != /dev/* ]]; then
-                    local source_uuid
-                    source_uuid=$(findmnt -n -o UUID "$source" 2>/dev/null)
-                    
-                    if [[ -n "$source_uuid" && "$source_uuid" == "$backup_drive_uuid" ]]; then
-                        echo -e "${RED}FEHLER: Backup-Laufwerk ist das gleiche wie Quell-Laufwerk!${NC}"
-                        echo -e "${RED}Quelle '$source' (UUID: $source_uuid) ist auf dem gleichen Laufwerk wie das Backup-Ziel '$backup_drive_path'${NC}"
-                        echo -e "${YELLOW}Sie können nicht auf das gleiche Laufwerk sichern, von dem Sie sichern!${NC}"
-                        echo ""
-                        show_available_drives
-                        return 1
-                    fi
+                if [[ $source == /dev/* ]]; then
+                    source_uuid=$(blkid -s UUID -o value "$source" 2>/dev/null)
+                else
+                    source_uuid=$(findmnt -n -f -o UUID --target "$source" 2>/dev/null)
+                fi
+                
+                if [[ -n "$source_uuid" && "$source_uuid" == "$backup_drive_uuid" ]]; then
+                    echo -e "${RED}FEHLER: Backup-Laufwerk ist das gleiche wie Quell-Laufwerk!${NC}"
+                    echo -e "${RED}Quelle '$source' (UUID: $source_uuid) ist auf dem gleichen Laufwerk wie das Backup-Ziel '$backup_drive_path'${NC}"
+                    echo -e "${YELLOW}Sie können nicht auf das gleiche Laufwerk sichern, von dem Sie sichern!${NC}"
+                    echo ""
+                    show_available_drives
+                    return 1
                 fi
             done
-            
-            echo -e "${GREEN}✓ Lokales Backup-Laufwerk Validierung erfolgreich${NC}"
-            return 0
             ;;
     esac
+    
+    # Freien Speicherplatz prüfen (Warnung, da die komprimierte Grösse vorab unbekannt ist)
+    local free_kb used_kb=0 src_used name backup_file source
+    free_kb=$(df -Pk "$backup_drive_path" 2>/dev/null | awk 'NR==2 {print $4}')
+    for name in "${!BACKUP_PARAMETERS[@]}"; do
+        IFS=':' read -r backup_file source <<< "${BACKUP_PARAMETERS[$name]}"
+        if [[ $source != /dev/* && -d "$source" ]]; then
+            src_used=$(df -Pk "$source" 2>/dev/null | awk 'NR==2 {print $3}')
+            used_kb=$(( used_kb + ${src_used:-0} ))
+        fi
+    done
+    if [[ -n "$free_kb" ]]; then
+        echo -e "${GREEN}✓ Freier Speicher auf Backup-Laufwerk: $(( free_kb / 1024 / 1024 )) GB (belegt auf Quellen: $(( used_kb / 1024 / 1024 )) GB unkomprimiert)${NC}"
+        if (( free_kb < used_kb / 2 )); then
+            echo -e "${YELLOW}⚠ Warnung: Freier Speicher könnte knapp werden. Alte Versionen werden erst nach${NC}"
+            echo -e "${YELLOW}  einem erfolgreichen neuen Backup gelöscht.${NC}"
+        fi
+    fi
+    
+    echo -e "${GREEN}✓ Backup-Laufwerk Validierung erfolgreich${NC}"
+    return 0
 }
 
 # Funktion zum Senden einer Fehler-E-Mail bei kritischen Fehlern
@@ -1124,7 +1826,7 @@ send_critical_error_mail() {
     error_body="${error_body//\{RUNTIME_SEC\}/$runtime_sec}"
     error_body="${error_body//\{ERROR_DETAILS\}/$error_message}"
     
-    echo -e "From: $MAIL_FROM\nSubject: $MAIL_SUBJECT_ERROR\nTo: $MAIL_TO\n\n$error_body" | ssmtp -t 2>/dev/null
+    send_mail "$MAIL_SUBJECT_ERROR" "$error_body"
 }
 
 # Backup-Laufwerk finden und setzen
@@ -1256,17 +1958,21 @@ do_backup() {
     # Setze aktuelle Backup-Datei für Signal-Handler
     CURRENT_BACKUP_FILE="$backup_file"
     
-    echo -e "${BLUE}Sichere Gerät: $device${NC}" | tee -a $BACKUP_LOG
-    ls -l "$device" >> $BACKUP_LOG 2>&1
-    lsblk "$device" >> $BACKUP_LOG 2>&1
-    
-    # fsarchiver Befehl je nach Verschlüsselungskonfiguration
+    echo -e "${BLUE}Sichere Gerät: $device${NC}" | tee -a "$BACKUP_LOG"
+    ls -l "$device" >> "$BACKUP_LOG" 2>&1
+    lsblk "$device" >> "$BACKUP_LOG" 2>&1
+
+    # fsarchiver-Optionen zusammenstellen
+    local fsa_opts=("${EXCLUDE_STATEMENTS[@]}" -o -v -A "-j$(nproc)" "-Z$ZSTD_COMPRESSION_VALUE")
     if [[ "$USE_ENCRYPTION" == true ]]; then
-        fsarchiver "${EXCLUDE_STATEMENTS[@]}" -o -v -A -j$(nproc) -Z$ZSTD_COMPRESSION_VALUE -c "${FSPASS}" savefs "$backup_file" "$device" 2>&1 | tee -a $BACKUP_LOG &
-    else
-        fsarchiver "${EXCLUDE_STATEMENTS[@]}" -o -v -A -j$(nproc) -Z$ZSTD_COMPRESSION_VALUE savefs "$backup_file" "$device" 2>&1 | tee -a $BACKUP_LOG &
+        fsa_opts+=(-c "${FSPASS}")
     fi
-    
+
+    # WICHTIG: Ausgabe per Process-Substitution an tee statt über eine Pipe.
+    # Bei "fsarchiver ... | tee &" wäre $! die PID von tee - der Exit-Code von
+    # fsarchiver ginge verloren und der Signal-Handler würde den falschen Prozess beenden.
+    fsarchiver "${fsa_opts[@]}" savefs "$backup_file" "$device" > >(tee -a "$BACKUP_LOG") 2>&1 &
+
     # PID des fsarchiver-Prozesses für Signal-Handler speichern
     CURRENT_FSARCHIVER_PID=$!
     
@@ -1276,6 +1982,10 @@ do_backup() {
     
     # fsarchiver-PID zurücksetzen (fertig)
     CURRENT_FSARCHIVER_PID=""
+
+    # Kurz warten, damit tee die letzten Zeilen ins Log geschrieben hat
+    # (wichtig für die anschliessende Fehlerauswertung des Logs)
+    sleep 1
     
     # Prüfen ob das Script unterbrochen wurde
     if [[ "$SCRIPT_INTERRUPTED" == true ]]; then
@@ -1325,7 +2035,7 @@ check_backup_errors() {
     fi
 
     local LOG_OUTPUT
-    LOG_OUTPUT=$(tail -n 5 "$BACKUP_LOG" | egrep -i "(files with errors)|\b(cannot|warning|error|errno|Errors detected)\b")
+    LOG_OUTPUT=$(tail -n 5 "$BACKUP_LOG" | grep -E -i "(files with errors)|\b(cannot|warning|error|errno|Errors detected)\b")
 
     # Prüfe auf Fehler in der Log-Ausgabe
     local has_errors=false
@@ -1399,15 +2109,16 @@ echo -e "${GREEN}Start: $BACKUP_START_DATE${NC}"
 echo -e "${GREEN}========================================${NC}"
 
 # Log-Datei initialisieren
-if [[ -e $BACKUP_LOG ]]; then
-    rm -f $BACKUP_LOG
+if [[ -e "$BACKUP_LOG" ]]; then
+    rm -f "$BACKUP_LOG"
 fi
-touch $BACKUP_LOG
+touch "$BACKUP_LOG"
 
-echo "Backup gestartet: $BACKUP_START_DATE" >> $BACKUP_LOG
+echo "Backup gestartet: $BACKUP_START_DATE" >> "$BACKUP_LOG"
 
 # Backup-Jobs durch Iteration über das assoziative Array ausführen
-for KEY in $(echo "${!BACKUP_PARAMETERS[@]}" | tr ' ' '\n' | sort -n); do
+mapfile -t SORTED_BACKUP_KEYS < <(printf '%s\n' "${!BACKUP_PARAMETERS[@]}" | sort)
+for KEY in "${SORTED_BACKUP_KEYS[@]}"; do
     # Prüfen ob Script unterbrochen wurde
     if [[ "$SCRIPT_INTERRUPTED" == true ]]; then
         echo -e "${YELLOW}Script-Unterbrechung erkannt. Stoppe weitere Backups.${NC}"
@@ -1453,8 +2164,7 @@ if [[ "$SCRIPT_INTERRUPTED" == true ]]; then
     mail_body="${mail_body//\{RUNTIME_MIN\}/$RUNTIME_MINUTES}"
     mail_body="${mail_body//\{RUNTIME_SEC\}/$RUNTIME_SECONDS}"
     
-    echo -e "From: $MAIL_FROM\nSubject: $MAIL_SUBJECT_INTERRUPTED\nTo: $MAIL_TO\n\n$mail_body" | ssmtp -t
-    echo -e "${YELLOW}Abbruch-E-Mail versendet${NC}"
+    send_mail "$MAIL_SUBJECT_INTERRUPTED" "$mail_body"
     
     exit 130  # Standard Exit-Code für SIGINT
 elif [ "$ERROR" -eq 1 ]; then
@@ -1470,8 +2180,7 @@ elif [ "$ERROR" -eq 1 ]; then
     mail_body="${mail_body//\{RUNTIME_SEC\}/$RUNTIME_SECONDS}"
     mail_body="${mail_body//\{ERROR_DETAILS\}/$ERROR_MSG}"
     
-    echo -e "From: $MAIL_FROM\nSubject: $MAIL_SUBJECT_ERROR\nTo: $MAIL_TO\n\n$mail_body" | ssmtp -t
-    echo -e "${YELLOW}Fehler-E-Mail versendet${NC}"
+    send_mail "$MAIL_SUBJECT_ERROR" "$mail_body"
 else
     echo -e "${GREEN}BACKUP ERFOLGREICH ABGESCHLOSSEN${NC}"
     echo -e "${GREEN}Ende: $(date +%d.%B.%Y,%T)${NC}"
@@ -1484,8 +2193,7 @@ else
     mail_body="${mail_body//\{RUNTIME_MIN\}/$RUNTIME_MINUTES}"   
     mail_body="${mail_body//\{RUNTIME_SEC\}/$RUNTIME_SECONDS}"
     
-    echo -e "From: $MAIL_FROM\nSubject: $MAIL_SUBJECT_SUCCESS\nTo: $MAIL_TO\n\n$mail_body" | ssmtp -t
-    echo -e "${GREEN}Erfolgs-E-Mail versendet${NC}"
+    send_mail "$MAIL_SUBJECT_SUCCESS" "$mail_body"
 fi
 
 # Script mit entsprechendem Exit-Code beenden
