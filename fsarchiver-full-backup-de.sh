@@ -757,7 +757,7 @@ ensure_msmtp_installed() {
 
 # Server-Einstellungen abfragen, MS_* als Vorschläge
 mail_ask_server_settings() {
-    local choice default_choice pw pw2
+    local choice default_choice pw
     while true; do
         MS_HOST=$(wizard_ask "SMTP-Server (z.B. mail.example.com)" "$MS_HOST")
         [[ "$MS_HOST" =~ ^[A-Za-z0-9.-]+$ ]] && break
@@ -782,22 +782,9 @@ mail_ask_server_settings() {
     fi
     if [[ -n "$MS_AUTH_USER" ]]; then
         while true; do
-            if [[ -n "$MS_PASSWORD" ]]; then
-                IFS= read -r -s -p "$(echo -e "${BLUE}?${NC} SMTP-Passwort [Enter = $(mask_secret "$MS_PASSWORD") behalten]: ")" pw </dev/tty
-                echo ""
-                [[ -z "$pw" ]] && break
-            else
-                IFS= read -r -s -p "$(echo -e "${BLUE}?${NC} SMTP-Passwort: ")" pw </dev/tty
-                echo ""
-                [[ -z "$pw" ]] && { echo -e "${YELLOW}  Das Passwort darf nicht leer sein.${NC}"; continue; }
-            fi
-            IFS= read -r -s -p "$(echo -e "${BLUE}?${NC} Passwort wiederholen: ")" pw2 </dev/tty
-            echo ""
-            if [[ "$pw" == "$pw2" ]]; then
-                MS_PASSWORD="$pw"
-                break
-            fi
-            echo -e "${YELLOW}  Die Passwörter stimmen nicht überein.${NC}"
+            IFS= read -e -r -i "$MS_PASSWORD" -p "$(wizard_prompt "SMTP-Passwort (wird beim Tippen angezeigt): ")" pw </dev/tty
+            [[ -n "$pw" ]] && { MS_PASSWORD="$pw"; break; }
+            echo -e "${YELLOW}  Das Passwort darf nicht leer sein.${NC}"
         done
     else
         MS_PASSWORD=""
@@ -858,6 +845,12 @@ mail_send_test() {
     fi
     echo -e "${RED}✗ Test-E-Mail fehlgeschlagen:${NC}"
     printf '%s\n' "$out" | sed 's/^/    /' | head -n 15
+    # Absender abgelehnt (Microsoft 365: SendAsDenied / 5.7.60, Postfix: Sender address rejected): Rückgabe 2
+    if [[ "$out" == *SendAsDenied* || "$out" == *"5.7.60"* || "$out" == *"Sender address rejected"* ||
+          "$out" == *"not allowed to send"* || "$out" == *"not owned by user"* ]]; then
+        echo -e "${YELLOW}  Hinweis: Der Server lehnt die Absenderadresse ab. Die meisten Anbieter akzeptieren nur die Login-Adresse als Absender.${NC}"
+        return 2
+    fi
     [[ "$out" == *"authentication"* || "$out" == *"535"* ]] &&
         echo -e "${YELLOW}  Hinweis: Benutzername oder Passwort wurden abgelehnt.${NC}"
     return 1
@@ -877,15 +870,51 @@ mail_write_msmtprc() {
     mv -f "$tmp" "$MSMTP_CONFIG"
 }
 
+# Absender aus dem Anzeigenamen von $1 und der Login-Adresse (nur wenn der Login eine Adresse ist)
+mail_login_sender() {
+    local addr="$MS_FROM" display
+    [[ "$MS_AUTH_USER" == *@* ]] && addr="$MS_AUTH_USER"
+    if [[ "$1" == *"<"* ]]; then
+        display="${1%%<*}"
+        display="${display%"${display##*[![:space:]]}"}"
+        printf '%s' "${display:+$display }<$addr>"
+    else
+        printf '%s' "$addr"
+    fi
+}
+
+# Wert eines Schlüssels der aktiven msmtp-Konfiguration (ohne Anführungszeichen)
+msmtp_value() {
+    awk -v k="$1" '$1 == k { $1 = ""; sub(/^[ \t]+/, ""); gsub(/^"|"$/, ""); v = $0 } END { print v }' "$MSMTP_CONFIG"
+}
+
+# MAIL_FROM in der Konfigurationsdatei ersetzen (nachdem die Mail-Einrichtung den Absender geändert hat)
+config_set_mail_from() {
+    local file="$1" value="$2" tmp line found=false
+    [[ -f "$file" ]] || return 1
+    tmp=$(mktemp "$(dirname "$file")/.fsarchiver-backup.conf.XXXXXX") || return 1
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        if [[ "$line" == MAIL_FROM=* ]]; then
+            line="MAIL_FROM=$(wizard_quote "$value")"
+            found=true
+        fi
+        printf '%s\n' "$line"
+    done < "$file" > "$tmp"
+    [[ "$found" == true ]] || printf 'MAIL_FROM=%s\n' "$(wizard_quote "$value")" >> "$tmp"
+    chown root:root "$tmp" 2>/dev/null
+    chmod 600 "$tmp"
+    mv -f "$tmp" "$file"
+}
+
 # NixOS: Passwortdatei plus configuration.nix-Block, dann auf den Rebuild warten
 mail_finish_nixos() {
-    local tmp
+    local tmp=""
     if [[ -n "$MS_AUTH_USER" ]]; then
+        # Bis zur Bestätigung des Rebuilds zwischengelagert, damit die laufende Konfiguration ihr Passwort behält
         tmp=$(mktemp "/etc/.msmtp-password.XXXXXX") || return 1
+        MAIL_TMPCFG="$tmp"
         printf '%s' "$MS_PASSWORD" > "$tmp" || { rm -f -- "$tmp"; return 1; }
         chown root:root "$tmp" 2>/dev/null
-        mv -f "$tmp" "$NIXOS_MSMTP_PASSWORD_FILE" || { rm -f -- "$tmp"; return 1; }
-        echo -e "${GREEN}✓ Passwort gespeichert in $NIXOS_MSMTP_PASSWORD_FILE (nur root, nie im Nix-Store)${NC}"
     fi
     echo ""
     echo -e "${GREEN}Diesen Block in /etc/nixos/configuration.nix einfügen:${NC}"
@@ -898,21 +927,51 @@ mail_finish_nixos() {
     echo "Danach ausführen:  sudo nixos-rebuild switch"
     while true; do
         wizard_yes_no "Rebuild erledigt - Konfiguration jetzt prüfen?" "j" || return 1
-        # Nur die neue Konfiguration zählt: sie muss den eingegebenen Server nennen
-        if msmtp_is_configured && grep -qE "^[[:space:]]*host[[:space:]]+\"?${MS_HOST//./\\.}\"?[[:space:]]*$" "$MSMTP_CONFIG"; then
+        # Nur die neue Konfiguration zählt: Server, Port und Benutzer müssen den Eingaben entsprechen
+        if msmtp_is_configured &&
+            [[ "$(msmtp_value host)" == "$MS_HOST" && "$(msmtp_value port)" == "$MS_PORT" &&
+               "$(msmtp_value user)" == "$MS_AUTH_USER" ]]; then
+            if [[ -n "$tmp" ]]; then
+                mv -f "$tmp" "$NIXOS_MSMTP_PASSWORD_FILE" || return 1
+                MAIL_TMPCFG=""
+                echo -e "${GREEN}✓ Passwort gespeichert in $NIXOS_MSMTP_PASSWORD_FILE (nur root, nie im Nix-Store)${NC}"
+            fi
             return 0
         fi
-        echo -e "${YELLOW}  msmtp oder die neue $MSMTP_CONFIG (Server $MS_HOST) fehlt noch. Wurde der Block eingefügt und war der Rebuild erfolgreich?${NC}"
+        echo -e "${YELLOW}  msmtp oder die neue $MSMTP_CONFIG ($MS_HOST:$MS_PORT, Benutzer ${MS_AUTH_USER:-keiner}) fehlt noch. Wurde der Block eingefügt und war der Rebuild erfolgreich?${NC}"
     done
 }
 
-# Nach erfolgreicher Migration anbieten, ssmtp zu entfernen (Standard: behalten)
+# Nach erfolgreicher Migration anbieten, ssmtp zu ersetzen oder zu entfernen (Standard: ssmtp behalten)
 mail_offer_ssmtp_removal() {
-    local platform="$1" cmd=""
+    local platform="$1" cmd="" removals
     command -v ssmtp &>/dev/null || return 0
+    echo "  Dieses Script benötigt ssmtp nicht mehr."
     case "$platform" in
-        # Ohne -y: der Paketmanager zeigt abhängige Pakete (mailx, logwatch ...) und fragt nach
-        debian) cmd="apt-get remove ssmtp" ;;
+        debian)
+            # Debian/Ubuntu/Mint: nie "apt-get remove ssmtp" - ssmtp ist der mail-transport-agent, von dem
+            # Meta-Pakete (mint-meta-core ...) abhängen; apt zieht dann postfix nach und entfernt sie (gemessen
+            # auf Linux Mint). msmtp-mta stellt ebenfalls sendmail bereit und ersetzt ssmtp in einem Schritt.
+            echo -e "${YELLOW}  Hinweis: Die root=-Weiterleitung von ssmtp wird nicht übernommen - E-Mails anderer Programme an root würden dann abgelehnt.${NC}"
+            wizard_yes_no "ssmtp durch msmtp-mta ersetzen (sendmail bleibt verfügbar, sonst wird nichts entfernt)?" "n" || return 0
+            # Erst Probelauf: abbrechen, wenn apt ausser ssmtp noch etwas entfernen würde
+            local dry
+            if ! dry=$(LC_ALL=C apt-get -s install msmtp-mta 2>&1); then
+                echo -e "${YELLOW}  Der apt-Probelauf ist fehlgeschlagen - ssmtp bleibt installiert.${NC}"
+                return 0
+            fi
+            removals=$(awk '/^(Remv|Purg) / && $2 != "ssmtp" {print $2}' <<< "$dry")
+            if [[ -n "$removals" ]]; then
+                echo -e "${YELLOW}  apt würde auch andere Pakete entfernen - ssmtp bleibt installiert:${NC}"
+                printf '    %s\n' $removals
+                echo "  ssmtp kann installiert bleiben, es stört nicht. Manuell prüfen mit: apt-get -s install msmtp-mta"
+                return 0
+            fi
+            DEBIAN_FRONTEND=noninteractive apt-get install -y msmtp-mta &&
+                echo -e "${GREEN}✓ ssmtp durch msmtp-mta ersetzt${NC}"
+            return 0
+            ;;
+        # Ohne -y: der Paketmanager zeigt abhängige Pakete und fragt nach
         fedora) cmd="dnf remove ssmtp" ;;
         arch)   cmd="pacman -R ssmtp" ;;
         suse)   cmd="zypper remove ssmtp" ;;
@@ -922,7 +981,6 @@ mail_offer_ssmtp_removal() {
             ;;
         *) return 0 ;;
     esac
-    echo "  Dieses Script benötigt ssmtp nicht mehr."
     echo "  Hinweis: Andere Programme versenden eventuell noch über das sendmail von ssmtp."
     if wizard_yes_no "ssmtp jetzt deinstallieren ($cmd)?" "n"; then
         bash -c "$cmd" && echo -e "${GREEN}✓ ssmtp entfernt${NC}"
@@ -934,7 +992,8 @@ mail_offer_ssmtp_removal() {
 # $1 = Test-Empfänger, $2 = From-Header. Rückgabe 0, wenn msmtp funktioniert.
 run_mail_setup() {
     local test_to="$1" test_from="$2"
-    local platform action migrating=false test_sent=false
+    local platform action migrating=false test_sent=false retest=false
+    MAIL_SETUP_FROM=""
     platform=$(detect_platform)
     MS_HOST="" MS_PORT="" MS_TLS="starttls" MS_AUTH_USER="" MS_PASSWORD="" MS_FROM="" MS_DOMAIN=""
     MS_TRUST=""
@@ -947,8 +1006,8 @@ run_mail_setup() {
     if msmtp_is_configured; then
         echo -e "${GREEN}✓ msmtp ist bereits eingerichtet ($MSMTP_CONFIG).${NC}"
         if ! wizard_yes_no "msmtp neu einrichten?" "n"; then
-            MS_HOST=$(awk '$1 == "host" {gsub(/"/, "", $2); print $2}' "$MSMTP_CONFIG" | tail -n1)
-            MS_PORT=$(awk '$1 == "port" {print $2}' "$MSMTP_CONFIG" | tail -n1)
+            MS_HOST=$(msmtp_value host)
+            MS_PORT=$(msmtp_value port)
             mail_final_check "$test_to" "$test_from" false "$platform"
             return $?
         fi
@@ -971,7 +1030,9 @@ run_mail_setup() {
     fi
 
     while true; do
-        if [[ "$migrating" == true && ( -z "$MS_AUTH_USER" || -n "$MS_PASSWORD" ) ]] &&
+        if [[ "$retest" == true ]]; then
+            retest=false
+        elif [[ "$migrating" == true && ( -z "$MS_AUTH_USER" || -n "$MS_PASSWORD" ) ]] &&
             wizard_yes_no "Diese Einstellungen unverändert verwenden?" "j"; then
             :
         else
@@ -988,13 +1049,34 @@ run_mail_setup() {
             break
         fi
 
+        # Eine zwischengelagerte Datei eines früheren Versuchs in diesem Lauf
+        rm -f -- "${MAIL_TMPCFG:-}"
         MAIL_TMPCFG=$(mktemp) || return 1
         chmod 600 "$MAIL_TMPCFG"
         generate_msmtprc > "$MAIL_TMPCFG"
         local ok=true
         mail_test_connection "$MAIL_TMPCFG" || ok=false
         if [[ "$ok" == true ]] && wizard_yes_no "Test-E-Mail an $test_to senden?" "j"; then
-            if mail_send_test "$MAIL_TMPCFG" "$test_to" "$test_from"; then test_sent=true; else ok=false; fi
+            local rc=0
+            mail_send_test "$MAIL_TMPCFG" "$test_to" "$test_from" || rc=$?
+            if (( rc == 0 )); then
+                test_sent=true
+            else
+                ok=false
+                if (( rc == 2 )); then
+                    local new_from
+                    new_from=$(mail_login_sender "$test_from")
+                    if [[ "$new_from" != "$test_from" ]] && wizard_yes_no "Ab jetzt $new_from als Absender verwenden?" "j"; then
+                        test_from="$new_from"
+                        MAIL_SETUP_FROM="$new_from"
+                        [[ "$MS_AUTH_USER" == *@* ]] && MS_FROM="$MS_AUTH_USER"
+                        rm -f -- "$MAIL_TMPCFG"
+                        MAIL_TMPCFG=""
+                        retest=true
+                        continue
+                    fi
+                fi
+            fi
         fi
         rm -f -- "$MAIL_TMPCFG"
         MAIL_TMPCFG=""
@@ -1033,7 +1115,17 @@ mail_final_check() {
     echo -e "${BLUE}Abschlussprüfung der aktiven Konfiguration:${NC}"
     if check_mail_configuration && [[ "$MAIL_BACKEND" == msmtp ]] && mail_test_connection "$MSMTP_CONFIG"; then
         if [[ "$test_sent" != true ]] && wizard_yes_no "Test-E-Mail an $test_to senden?" "j"; then
-            mail_send_test "$MSMTP_CONFIG" "$test_to" "$test_from" || { echo -e "${RED}✗ Die aktive Konfiguration funktioniert noch nicht - erneut ausführen: sudo $SCRIPT_PATH --mail-setup${NC}"; return 1; }
+            local rc=0 new_from
+            mail_send_test "$MSMTP_CONFIG" "$test_to" "$test_from" || rc=$?
+            if (( rc == 2 )); then
+                new_from=$(mail_login_sender "$test_from")
+                if [[ "$new_from" != "$test_from" ]] && wizard_yes_no "Ab jetzt $new_from als Absender verwenden?" "j"; then
+                    MAIL_SETUP_FROM="$new_from"
+                    test_from="$new_from"
+                    mail_send_test "$MSMTP_CONFIG" "$test_to" "$test_from" && rc=0
+                fi
+            fi
+            (( rc == 0 )) || { echo -e "${RED}✗ Die aktive Konfiguration funktioniert noch nicht - erneut ausführen: sudo $SCRIPT_PATH --mail-setup${NC}"; return 1; }
         fi
         echo -e "${GREEN}✓ E-Mail-Versand über msmtp ist bereit${NC}"
     else
@@ -1090,15 +1182,21 @@ WIZARD_NETWORK_FSTYPES="nfs,nfs4,cifs,smb3"
 
 # --- Eingabe-Hilfsfunktionen (lesen immer direkt vom Terminal) ---
 
+# Prompt für read -e: Farbcodes in \001/\002 eingeschlossen, damit readline die Breite richtig zählt
+wizard_prompt() {
+    printf '\001%b\002?\001%b\002 %s' "$BLUE" "$NC" "$1"
+}
+
 # Freitext abfragen. Ausgabe: Antwort oder Standardwert
 wizard_ask() {
     local prompt="$1"
     local default="${2:-}"
     local answer
     if [[ -n "$default" ]]; then
-        read -r -p "$(echo -e "${BLUE}?${NC} ${prompt} [${default}]: ")" answer </dev/tty
+        # read -e aktiviert die Zeilenbearbeitung (Cursortasten, Einfügen) statt roher Escape-Sequenzen
+        read -e -r -p "$(wizard_prompt "${prompt} [${default}]: ")" answer </dev/tty
     else
-        read -r -p "$(echo -e "${BLUE}?${NC} ${prompt}: ")" answer </dev/tty
+        read -e -r -p "$(wizard_prompt "${prompt}: ")" answer </dev/tty
     fi
     printf '%s' "${answer:-$default}"
 }
@@ -1110,7 +1208,7 @@ wizard_yes_no() {
     local hint answer
     [[ "$default" == "j" ]] && hint="J/n" || hint="j/N"
     while true; do
-        read -r -p "$(echo -e "${BLUE}?${NC} ${prompt} [${hint}]: ")" answer </dev/tty
+        read -e -r -p "$(wizard_prompt "${prompt} [${hint}]: ")" answer </dev/tty
         answer="${answer:-$default}"
         case "${answer,,}" in
             j|ja|y|yes) return 0 ;;
@@ -1394,7 +1492,7 @@ wizard_select_encryption() {
         return 0
     fi
 
-    local pf pw1 pw2
+    local pf pw1
     pf=$(wizard_ask "Pfad der Passwort-Datei (nur für root lesbar)" "${PASSWORD_FILE:-/root/.fsarchiver-backup.pass}")
 
     if [[ -f "$pf" ]]; then
@@ -1408,11 +1506,8 @@ wizard_select_encryption() {
         chmod 600 "$pf" 2>/dev/null
     elif wizard_yes_no "Datei existiert nicht. Jetzt Passwort festlegen?" "j"; then
         while true; do
-            read -r -s -p "$(echo -e "${BLUE}?${NC} Passwort (6-64 Zeichen): ")" pw1 </dev/tty; echo
-            read -r -s -p "$(echo -e "${BLUE}?${NC} Passwort wiederholen: ")" pw2 </dev/tty; echo
-            if [[ "$pw1" != "$pw2" ]]; then
-                echo -e "${YELLOW}  Die Passwörter stimmen nicht überein.${NC}"
-            elif (( ${#pw1} < 6 || ${#pw1} > 64 )); then
+            IFS= read -e -r -p "$(wizard_prompt "Passwort, 6-64 Zeichen (wird beim Tippen angezeigt): ")" pw1 </dev/tty
+            if (( ${#pw1} < 6 || ${#pw1} > 64 )); then
                 echo -e "${YELLOW}  Das Passwort muss 6 bis 64 Zeichen lang sein.${NC}"
             else
                 break
@@ -1420,7 +1515,7 @@ wizard_select_encryption() {
         done
         mkdir -p -m 700 "$(dirname "$pf")"
         ( umask 077; printf '%s' "$pw1" > "$pf" )
-        unset pw1 pw2
+        unset pw1
         echo -e "${GREEN}  ✓ Passwort-Datei erstellt: $pf${NC}"
         echo -e "${YELLOW}  WICHTIG: Bewahren Sie das Passwort zusätzlich sicher auf (z.B. Passwort-Manager).${NC}"
         echo -e "${YELLOW}  Ohne Passwort ist keine Wiederherstellung möglich!${NC}"
@@ -1452,7 +1547,10 @@ wizard_select_mail() {
     done
     WZ_MAIL_FROM=$(wizard_ask "Absender (Name <adresse>)" "${WZ_MAIL_FROM:-fsarchiver-backup <root@$(hostname -f 2>/dev/null || hostname)>}")
 
-    if ! run_mail_setup "$WZ_MAIL_TO" "$WZ_MAIL_FROM"; then
+    local mail_rc=0
+    run_mail_setup "$WZ_MAIL_TO" "$WZ_MAIL_FROM" || mail_rc=$?
+    [[ -n "$MAIL_SETUP_FROM" ]] && WZ_MAIL_FROM="$MAIL_SETUP_FROM"
+    if (( mail_rc != 0 )); then
         if ! msmtp_is_configured && command -v ssmtp &>/dev/null && ssmtp_is_configured; then
             echo -e "${YELLOW}  Nicht migriert - E-Mails gehen weiter über ssmtp, bis: sudo $SCRIPT_PATH --mail-setup${NC}"
             return 0
@@ -1670,8 +1768,16 @@ if [[ "$RUN_MAIL_SETUP" == true ]]; then
         mail_to=$(wizard_ask "Empfänger-Adresse für die Test-E-Mail" "$mail_to")
     done
     [[ "$CONFIG_LOADED" == true && "${MAIL_ENABLED:-false}" != true ]] && echo -e "${YELLOW}ℹ E-Mail-Benachrichtigungen sind in der Konfiguration deaktiviert - aktivieren mit: sudo $SCRIPT_PATH --setup${NC}"
-    run_mail_setup "$mail_to" "${MAIL_FROM:-fsarchiver-backup <root@$(hostname -f 2>/dev/null || hostname)>}"
-    exit $?
+    mail_rc=0
+    run_mail_setup "$mail_to" "${MAIL_FROM:-fsarchiver-backup <root@$(hostname -f 2>/dev/null || hostname)>}" || mail_rc=$?
+    if (( mail_rc == 0 )) && [[ -n "$MAIL_SETUP_FROM" && "$CONFIG_LOADED" == true ]]; then
+        if config_set_mail_from "$CONFIG_FILE" "$MAIL_SETUP_FROM"; then
+            echo -e "${GREEN}✓ MAIL_FROM in $CONFIG_FILE gesetzt auf: $MAIL_SETUP_FROM${NC}"
+        else
+            echo -e "${YELLOW}MAIL_FROM in $CONFIG_FILE konnte nicht angepasst werden - setzen mit: sudo $SCRIPT_PATH --setup${NC}"
+        fi
+    fi
+    exit "$mail_rc"
 fi
 
 if [[ "$RUN_SETUP" == true ]]; then
@@ -1706,8 +1812,14 @@ if [[ "$MAIL_ENABLED" == true ]]; then
     if ! msmtp_is_configured && ssmtp_is_configured && [[ -t 0 && -t 1 ]]; then
         echo -e "${YELLOW}E-Mails werden noch über ssmtp versendet, das nicht mehr gepflegt wird.${NC}"
         if wizard_yes_no "Jetzt auf msmtp umstellen?" "j"; then
-            run_mail_setup "$MAIL_TO" "$MAIL_FROM" || msmtp_is_configured ||
+            mail_rc=0
+            run_mail_setup "$MAIL_TO" "$MAIL_FROM" || mail_rc=$?
+            (( mail_rc == 0 )) || msmtp_is_configured ||
                 echo -e "${YELLOW}Migration nicht abgeschlossen - für diesen Lauf bleibt ssmtp in Gebrauch.${NC}"
+            if (( mail_rc == 0 )) && [[ -n "$MAIL_SETUP_FROM" ]]; then
+                MAIL_FROM="$MAIL_SETUP_FROM"
+                config_set_mail_from "$CONFIG_FILE" "$MAIL_FROM"
+            fi
         fi
     fi
     if ! check_mail_configuration; then

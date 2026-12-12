@@ -67,6 +67,9 @@ This repository contains a powerful, open-source bash script for creating secure
 
 1. Run the script with root privileges: `sudo ./backup_script.sh`
 2. Set up or migrate mail delivery: `sudo ./fsarchiver-full-backup-en.sh --mail-setup` (also part of `--setup`). An existing ssmtp configuration (`/etc/ssmtp/ssmtp.conf`) is detected and taken over; the result is `/etc/msmtprc` (root, 0600), on NixOS `/etc/msmtp-password` plus a `programs.msmtp` block
+   - Passwords are shown while typing; all prompts support cursor keys and pasting.
+   - If the server rejects the sender (e.g. Microsoft 365 `SendAsDenied`), the login address is offered as sender and written to the configuration.
+   - On Debian/Ubuntu/Mint ssmtp is never removed with `apt-get remove` (it would pull in postfix and remove meta packages such as `mint-meta-core`); it can be replaced by `msmtp-mta` after an apt dry run shows nothing else is removed.
 
 ## Detailed Features
 
