@@ -46,22 +46,19 @@ This repository contains a powerful, open-source bash script for creating secure
 
 ### Configuration
 
-1. **Open the script in a text editor**: `nano backup_script.sh`
-2. Configure the following parameters:
+All settings live in `/etc/fsarchiver-backup.conf` (root, 0600) - the script itself holds no system-specific values and can be updated from Git unchanged.
 
-#### Essential Configuration
-- `BACKUP_PARAMETERS`: Define backup sources and targets (supports both mount points and device paths)
-- `BACKUP_DRIVE_UUIDS`: Array of UUIDs for local drives and network paths for network drives
-- `VERSIONS_TO_KEEP`: Number of backup versions to retain per backup type
-- `BACKUP_LOG`: Set the path for log files
+1. **Create it**: `sudo ./fsarchiver-full-backup-en.sh --setup` - the wizard detects drives, asks for every setting and writes the complete, commented file.
+2. **Edit it**: open `/etc/fsarchiver-backup.conf`; every option is documented there.
+3. **Complete an older file**: `sudo ./fsarchiver-full-backup-en.sh --update-config` writes every missing option with its default and keeps all values (previous file as `.bak`). An interactive run offers this automatically; a cron run uses the defaults and prints a warning.
 
-#### Optional Configuration
-- `PASSWORD_FILE`: Specify the location of the encryption password file (optional)
-- Email settings (`MAIL_FROM`, `MAIL_TO`, `MAIL_SUBJECT_*`, `MAIL_BODY_*`)
-- `EXCLUDE_PATHS`: Comprehensive list of paths to exclude from backups (pre-configured)
-- `ZSTD_COMPRESSION_VALUE`: Adjust compression level (0-22, default: 5)
-
-3. Save and exit the editor
+#### Options in the configuration file
+- `BACKUP_PARAMETERS`: backup sources (`[Name]='base-file-name:mount point or device'`)
+- `BACKUP_DRIVE_UUIDS`: backup targets (UUID, `//server/share`, `server:/path` or a mount point)
+- `VERSIONS_TO_KEEP`, `BACKUP_LOG`, `ZSTD_COMPRESSION_VALUE` (1-22)
+- `PASSWORD_FILE`: encryption password file (empty = no encryption)
+- `MAIL_ENABLED`, `MAIL_FROM`, `MAIL_TO`, `MAIL_SUBJECT_*`, `MAIL_BODY_*` (placeholders `{HOSTNAME}`, `{BACKUP_DATE}`, `{RUNTIME_MIN}`, `{RUNTIME_SEC}`, `{ERROR_DETAILS}`)
+- `EXCLUDE_PATHS`: the commented default list; own patterns go below it as `EXCLUDE_PATHS+=( ... )`. Patterns are relative to the root of the backed-up filesystem: on a volume mounted at `/media/user/MISC`, its folder `Snapshots` is excluded with `"/Snapshots"`.
 
 ### Usage
 
@@ -136,9 +133,8 @@ The script uses ZSTD compression with configurable levels:
 - **Higher compression levels (15-22)**: Better compression ratios, slower backup times, "ultra" settings
 - **Medium levels (5-10)**: Balanced compression and speed (recommended)
 - **Lower levels (1-4)**: Faster backups with less compression
-- **Level 0**: No compression (fastest)
 
-Modify the `ZSTD_COMPRESSION_VALUE` in the script to balance between backup size and speed.
+Set `ZSTD_COMPRESSION_VALUE` (1-22) in `/etc/fsarchiver-backup.conf` to balance between backup size and speed.
 
 ## Network Drive Configuration
 

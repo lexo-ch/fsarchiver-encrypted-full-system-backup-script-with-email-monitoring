@@ -24,68 +24,46 @@
 #   sudo ./fsarchiver-full-backup-en.sh --setup      Start setup wizard
 #   sudo ./fsarchiver-full-backup-en.sh --mail-setup Set up or migrate mail delivery (msmtp)
 #   sudo ./fsarchiver-full-backup-en.sh --config F   Use a different configuration file
+#   sudo ./fsarchiver-full-backup-en.sh --update-config Complete an older configuration file
 #   ./fsarchiver-full-backup-en.sh --help            Show help
 #
 # CONFIGURATION:
-# This script intentionally contains NO system-specific values. On first
-# run (or with --setup) a wizard creates the configuration file
-# (default: /etc/fsarchiver-backup.conf). This way the script itself can be
-# committed to a Git repository unchanged.
-#
-# The configuration file is sourced as Bash code and can override any of
-# the defaults below (e.g. EXCLUDE_PATHS or MAIL_BODY_*).
+# Every setting lives in the configuration file (default:
+# /etc/fsarchiver-backup.conf): sources, targets, retention, compression,
+# encryption, email texts and the exclusion list. The wizard (--setup)
+# writes it complete and commented; --update-config adds options missing
+# from an older file. The script itself carries only the built-in defaults
+# for a new file and can be committed to a Git repository unchanged.
 #####################################################################
 
 #####################################################################
-# DEFAULTS (overridden by the configuration file)
+# BUILT-IN DEFAULTS (seed a new configuration file and fill options an older one lacks)
 #####################################################################
 
 # Path of the configuration file (can be changed with --config or the
 # environment variable FSARCHIVER_BACKUP_CONFIG)
 CONFIG_FILE="${FSARCHIVER_BACKUP_CONFIG:-/etc/fsarchiver-backup.conf}"
 
-# Filesystems to back up
-# Format: BACKUP_PARAMETERS["Name"]="base-file-name:mount point or device path"
-# The script automatically appends a timestamp (e.g. backup-efi-20250625-123456.fsa)
+# Defaults for a new configuration file and for options an older file lacks.
+# The documentation of every option is written into the configuration file.
 declare -A BACKUP_PARAMETERS=()
-
-# Backup targets. Possible entries:
-# - UUID of a local drive               e.g. "12345678-1234-1234-1234-123456789abc"
-# - SMB/CIFS share (mounted)            e.g. "//server/share"
-# - NFS export (mounted)                e.g. "server:/path"
-# - Mount point                         e.g. "/media/backup"
-# If several targets are available, the target whose newest backup is the
-# oldest is used (automatic rotation between drives).
 BACKUP_DRIVE_UUIDS=()
-
-# Number of backup versions to keep per backup type
 VERSIONS_TO_KEEP=1
-
-# Backup log file location
 BACKUP_LOG="/var/log/fsarchiver-bkp.log"
-
-# Password file for encrypted archives (empty = no encryption)
 PASSWORD_FILE=""
-
-# Email notifications (sent via msmtp, see /etc/msmtprc; set up with --mail-setup)
 MAIL_ENABLED=false
 MAIL_FROM=""
 MAIL_TO=""
-MAIL_SUBJECT_ERROR="[ERROR] Backup of $(hostname) failed"
-MAIL_SUBJECT_SUCCESS="[SUCCESS] Backup of $(hostname) completed successfully"
-MAIL_SUBJECT_INTERRUPTED="[ABORTED] Backup of $(hostname) was interrupted"
-
-# Email content
-# Available placeholders: {BACKUP_DATE}, {RUNTIME_MIN}, {RUNTIME_SEC}, {ERROR_DETAILS}
+MAIL_SUBJECT_ERROR='[ERROR] Backup of {HOSTNAME} failed'
+MAIL_SUBJECT_SUCCESS='[SUCCESS] Backup of {HOSTNAME} completed successfully'
+MAIL_SUBJECT_INTERRUPTED='[ABORTED] Backup of {HOSTNAME} was interrupted'
 MAIL_BODY_SUCCESS="Backup completed successfully on: {BACKUP_DATE}\nRuntime: {RUNTIME_MIN} minutes and {RUNTIME_SEC} seconds."
 MAIL_BODY_ERROR="Backup failed!\n\nBackup start: {BACKUP_DATE}\nRuntime: {RUNTIME_MIN} minutes and {RUNTIME_SEC} seconds.\n\nERROR REPORT:\n{ERROR_DETAILS}"
 MAIL_BODY_INTERRUPTED="Backup was interrupted!\n\nBackup start: {BACKUP_DATE}\nInterrupted after: {RUNTIME_MIN} minutes and {RUNTIME_SEC} seconds.\n\nThe backup was terminated by user action (CTRL+C) or a system signal.\nIncomplete backup files have been removed."
-
-# ZSTD compression level (1-22)
-# 1 = fastest/weakest compression, 22 = slowest/best compression.
-# The zstd default is 3. Levels above 20 require a lot of memory.
 ZSTD_COMPRESSION_VALUE=3
 
+# Default exclusion list, written verbatim (with its comments) into the configuration file
+read -r -d '' DEFAULT_EXCLUDES <<'EXCLUDES_EOF' || true
 # Paths to exclude from the backup
 #
 # IMPORTANT: HOW FSARCHIVER EXCLUSIONS WORK:
@@ -365,6 +343,8 @@ EXCLUDE_PATHS=(
     "*/.steam/steam/dumps/*"        # Steam crash dumps
     "*/.local/share/Steam/logs/*"   # Steam logs (alternative location)
 )
+EXCLUDES_EOF
+eval "$DEFAULT_EXCLUDES"
 
 #####################################################################
 # SYSTEM FUNCTIONS AND HELPERS
@@ -389,13 +369,14 @@ CURRENT_FSARCHIVER_PID=""
 SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 RUN_SETUP=false
 RUN_MAIL_SETUP=false
+RUN_UPDATE_CONFIG=false
 MAIL_BACKEND=""
 
 # Send an email (only if MAIL_ENABLED=true)
 # Parameters: $1 = subject, $2 = body (\n is interpreted as a line break)
 send_mail() {
-    local subject="$1"
-    local body="$2"
+    local subject="${1//\{HOSTNAME\}/$(hostname)}"
+    local body="${2//\{HOSTNAME\}/$(hostname)}"
 
     if [[ "${MAIL_ENABLED:-false}" != true ]]; then
         return 0
@@ -423,6 +404,7 @@ Creates versioned fsarchiver backups of the configured filesystems.
 Options:
   -s, --setup          Start the setup wizard (creates or changes the configuration)
   -m, --mail-setup     Set up mail delivery via msmtp (migrates an existing ssmtp setup)
+  -u, --update-config  Write all options into the configuration file (keeps values, adds missing ones)
   -c, --config FILE    Use this configuration file (default: /etc/fsarchiver-backup.conf)
   -h, --help           Show this help
 
@@ -439,6 +421,9 @@ while (( $# > 0 )); do
             ;;
         -m|--mail-setup)
             RUN_MAIL_SETUP=true
+            ;;
+        -u|--update-config)
+            RUN_UPDATE_CONFIG=true
             ;;
         -c|--config)
             shift
@@ -1566,53 +1551,193 @@ wizard_select_mail() {
     fi
 }
 
-# --- Step 6: Summary and save ---
-wizard_write_config() {
+# Writes the complete, commented configuration from the current values (root, 0600)
+write_config_file() {
     local file="$1"
     local dir tmp k t
     dir=$(dirname "$file")
     mkdir -p "$dir" || return 1
     tmp=$(mktemp "${dir}/.fsarchiver-backup.conf.XXXXXX") || return 1
-
     {
-        echo "# Configuration for $(basename "$SCRIPT_PATH")"
-        echo "# Created by the setup wizard on $(date +"$DATE_FORMAT") on $(hostname)"
-        echo "# Change with: sudo $SCRIPT_PATH --setup"
-        echo "#"
-        echo "# This file is sourced as Bash code and must only be writable"
-        echo "# by root. Other defaults from the script (e.g. EXCLUDE_PATHS"
-        echo "# or MAIL_BODY_*) can also be overridden here."
+    local head
+    head=$(cat <<'CONF_TXT'
+# Configuration for the fsarchiver full backup script
+# Change with: sudo SCRIPT --setup   (wizard)
+#              sudo SCRIPT --update-config   (adds missing options, keeps values)
+#
+# This file is sourced as Bash code and must only be writable by root.
+# Every setting of the backup lives here; the script holds no own values.
+CONF_TXT
+)
+    printf '%s\n' "${head//SCRIPT/$SCRIPT_PATH}"
+        echo "# Written on $(date "+%Y-%m-%d %H:%M:%S") on $(hostname)"
         echo ""
-        echo "# Filesystems to back up: [Name]='base-file-name:mount point or device path'"
-        echo "declare -gA BACKUP_PARAMETERS=("
-        for k in $(printf '%s\n' "${!WZ_PARAMS[@]}" | sort); do
-            echo "    [$(wizard_quote "$k")]=$(wizard_quote "${WZ_PARAMS[$k]}")"
-        done
-        echo ")"
-        echo ""
-        echo "# Backup targets: UUID, //server/share, server:/path or /mount/point"
-        echo "BACKUP_DRIVE_UUIDS=("
-        for t in "${WZ_TARGETS[@]}"; do
-            echo "    $(wizard_quote "$t")"
-        done
-        echo ")"
-        echo ""
-        echo "VERSIONS_TO_KEEP=$WZ_VERSIONS"
-        echo "ZSTD_COMPRESSION_VALUE=$WZ_ZSTD"
-        echo "BACKUP_LOG=$(wizard_quote "$WZ_LOG")"
-        echo ""
-        echo "# Encryption (empty = no encryption)"
-        echo "PASSWORD_FILE=$(wizard_quote "$WZ_PASSWORD_FILE")"
-        echo ""
-        echo "# Email notifications"
-        echo "MAIL_ENABLED=$WZ_MAIL_ENABLED"
-        echo "MAIL_FROM=$(wizard_quote "$WZ_MAIL_FROM")"
-        echo "MAIL_TO=$(wizard_quote "$WZ_MAIL_TO")"
-    } > "$tmp" || { rm -f "$tmp"; return 1; }
-
+    cat <<'CONF_TXT'
+# Filesystems to back up
+# Format: [Name]='base-file-name:mount point or device path' inside the parentheses below
+# The script automatically appends a timestamp (e.g. backup-efi-20250625-123456.fsa)
+CONF_TXT
+    echo "declare -gA BACKUP_PARAMETERS=("
+    while IFS= read -r k; do
+        [[ -n "$k" ]] && echo "    [$(wizard_quote "$k")]=$(wizard_quote "${BACKUP_PARAMETERS[$k]}")"
+    done < <(printf '%s\n' "${!BACKUP_PARAMETERS[@]}" | sort)
+    echo ")"
+    echo ""
+    cat <<'CONF_TXT'
+# Backup targets. Possible entries:
+# - UUID of a local drive               e.g. "12345678-1234-1234-1234-123456789abc"
+# - SMB/CIFS share (mounted)            e.g. "//server/share"
+# - NFS export (mounted)                e.g. "server:/path"
+# - Mount point                         e.g. "/media/backup"
+# If several targets are available, the target whose newest backup is the
+# oldest is used (automatic rotation between drives).
+CONF_TXT
+    echo "BACKUP_DRIVE_UUIDS=("
+    for t in "${BACKUP_DRIVE_UUIDS[@]}"; do
+        echo "    $(wizard_quote "$t")"
+    done
+    echo ")"
+    echo ""
+    cat <<'CONF_TXT'
+# Number of backup versions to keep per backup type
+CONF_TXT
+    echo "VERSIONS_TO_KEEP=$(wizard_quote "$VERSIONS_TO_KEEP")"
+    echo ""
+    cat <<'CONF_TXT'
+# Backup log file location
+CONF_TXT
+    echo "BACKUP_LOG=$(wizard_quote "$BACKUP_LOG")"
+    echo ""
+    cat <<'CONF_TXT'
+# Password file for encrypted archives (empty = no encryption)
+CONF_TXT
+    echo "PASSWORD_FILE=$(wizard_quote "$PASSWORD_FILE")"
+    echo ""
+    cat <<'CONF_TXT'
+# Email notifications (sent via msmtp, see /etc/msmtprc; set up with --mail-setup)
+# Placeholder {HOSTNAME} = name of this computer
+CONF_TXT
+    [[ "$MAIL_ENABLED" == true ]] && echo "MAIL_ENABLED=true" || echo "MAIL_ENABLED=false"
+    echo "MAIL_FROM=$(wizard_quote "$MAIL_FROM")"
+    echo "MAIL_TO=$(wizard_quote "$MAIL_TO")"
+    echo "MAIL_SUBJECT_ERROR=$(wizard_quote "$MAIL_SUBJECT_ERROR")"
+    echo "MAIL_SUBJECT_SUCCESS=$(wizard_quote "$MAIL_SUBJECT_SUCCESS")"
+    echo "MAIL_SUBJECT_INTERRUPTED=$(wizard_quote "$MAIL_SUBJECT_INTERRUPTED")"
+    echo ""
+    cat <<'CONF_TXT'
+# Email content
+# Available placeholders: {HOSTNAME}, {BACKUP_DATE}, {RUNTIME_MIN}, {RUNTIME_SEC}, {ERROR_DETAILS}
+CONF_TXT
+    echo "MAIL_BODY_SUCCESS=$(wizard_quote "$MAIL_BODY_SUCCESS")"
+    echo "MAIL_BODY_ERROR=$(wizard_quote "$MAIL_BODY_ERROR")"
+    echo "MAIL_BODY_INTERRUPTED=$(wizard_quote "$MAIL_BODY_INTERRUPTED")"
+    echo ""
+    cat <<'CONF_TXT'
+# ZSTD compression level (1-22)
+# 1 = fastest/weakest compression, 22 = slowest/best compression.
+# The zstd default is 3. Levels above 20 require a lot of memory.
+CONF_TXT
+    echo "ZSTD_COMPRESSION_VALUE=$(wizard_quote "$ZSTD_COMPRESSION_VALUE")"
+    echo ""
+        config_print_excludes
+    } > "$tmp" || { rm -f -- "$tmp"; return 1; }
     chown root:root "$tmp" 2>/dev/null
     chmod 600 "$tmp"
     mv -f "$tmp" "$file"
+}
+
+# Exclusions: the commented default list, then own additions or an own list
+config_print_excludes() {
+    local -a defaults=()
+    local i same=true prefix=true
+    printf '%s\n' "$DEFAULT_EXCLUDES"
+    eval "${DEFAULT_EXCLUDES/EXCLUDE_PATHS=(/defaults=(}"
+    (( ${#EXCLUDE_PATHS[@]} == ${#defaults[@]} )) || same=false
+    (( ${#EXCLUDE_PATHS[@]} >= ${#defaults[@]} )) || prefix=false
+    for i in "${!defaults[@]}"; do
+        if [[ "${EXCLUDE_PATHS[$i]-}" != "${defaults[$i]}" ]]; then
+            same=false
+            prefix=false
+            break
+        fi
+    done
+    if [[ "$same" == true ]]; then
+        echo ""
+        echo "# Own patterns: add them below this list as EXCLUDE_PATHS+=( ... )"
+        return 0
+    fi
+    echo ""
+    if [[ "$prefix" == true ]]; then
+        echo "# Own additions to the default list"
+        echo "EXCLUDE_PATHS+=("
+        for (( i = ${#defaults[@]}; i < ${#EXCLUDE_PATHS[@]}; i++ )); do
+            echo "    $(wizard_quote "${EXCLUDE_PATHS[$i]}")"
+        done
+    else
+        echo "# Own list: replaces the default list above"
+        echo "EXCLUDE_PATHS=("
+        for i in "${!EXCLUDE_PATHS[@]}"; do
+            echo "    $(wizard_quote "${EXCLUDE_PATHS[$i]}")"
+        done
+    fi
+    echo ")"
+}
+
+# Options the configuration file does not set (they fall back to the built-in defaults)
+config_missing_keys() {
+    local key missing=()
+    for key in BACKUP_PARAMETERS BACKUP_DRIVE_UUIDS VERSIONS_TO_KEEP BACKUP_LOG PASSWORD_FILE MAIL_ENABLED MAIL_FROM MAIL_TO MAIL_SUBJECT_ERROR MAIL_SUBJECT_SUCCESS MAIL_SUBJECT_INTERRUPTED MAIL_BODY_SUCCESS MAIL_BODY_ERROR MAIL_BODY_INTERRUPTED ZSTD_COMPRESSION_VALUE EXCLUDE_PATHS; do
+        grep -qE "^[[:space:]]*((export|declare|typeset|local)([[:space:]]+-[A-Za-z]+)*[[:space:]]+)?${key}(=|\[)" "$CONFIG_FILE" || missing+=("$key")
+    done
+    printf '%s' "${missing[*]}"
+}
+
+# Timestamped copy of the current configuration file; prints its path
+config_backup() {
+    local bak
+    bak="$1.bak-$(date +%Y%m%d-%H%M%S)"
+    cp -p "$1" "$bak" || return 1
+    printf '%s' "$bak"
+}
+
+# Rewrites the configuration with all options: keeps every value, adds missing ones (old file as .bak)
+update_config_file() {
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        echo -e "${RED}No configuration file found: $CONFIG_FILE - create one with: sudo $SCRIPT_PATH --setup${NC}" >&2
+        return 1
+    fi
+    local bak
+    bak=$(config_backup "$CONFIG_FILE") || return 1
+    if ! write_config_file "$CONFIG_FILE"; then
+        echo -e "${RED}✗ Could not write $CONFIG_FILE${NC}" >&2
+        return 1
+    fi
+    echo "  Previous configuration saved as $bak"
+    echo -e "${YELLOW}  Note: own Bash code in the file (beyond the options) is not carried over - it stays in the .bak file.${NC}"
+    echo -e "${GREEN}✓ Configuration completed: $CONFIG_FILE${NC}"
+}
+
+# --- Step 6: Summary and save ---
+wizard_write_config() {
+    local k
+    BACKUP_PARAMETERS=()
+    for k in "${!WZ_PARAMS[@]}"; do
+        BACKUP_PARAMETERS["$k"]="${WZ_PARAMS[$k]}"
+    done
+    BACKUP_DRIVE_UUIDS=("${WZ_TARGETS[@]}")
+    VERSIONS_TO_KEEP="$WZ_VERSIONS"
+    ZSTD_COMPRESSION_VALUE="$WZ_ZSTD"
+    BACKUP_LOG="$WZ_LOG"
+    PASSWORD_FILE="$WZ_PASSWORD_FILE"
+    MAIL_ENABLED="$WZ_MAIL_ENABLED"
+    MAIL_FROM="$WZ_MAIL_FROM"
+    MAIL_TO="$WZ_MAIL_TO"
+    if [[ -f "$1" ]]; then
+        local bak
+        bak=$(config_backup "$1") || return 1
+        echo "  Previous configuration saved as $bak"
+    fi
+    write_config_file "$1"
 }
 
 run_setup_wizard() {
@@ -1757,6 +1882,27 @@ if [[ -f "$CONFIG_FILE" ]]; then
     # shellcheck source=/dev/null
     source "$CONFIG_FILE"
     CONFIG_LOADED=true
+fi
+
+if [[ "$RUN_UPDATE_CONFIG" == true ]]; then
+    update_config_file
+    exit $?
+fi
+
+if [[ "$CONFIG_LOADED" == true && "$RUN_SETUP" != true ]]; then
+    cfg_missing=$(config_missing_keys)
+    if [[ -n "$cfg_missing" ]]; then
+        if [[ -t 0 && -t 1 ]]; then
+            echo -e "${YELLOW}The configuration lacks options that now belong in it:${NC}"
+            printf '  - %s\n' $cfg_missing
+            echo "They use the built-in defaults for now."
+            if wizard_yes_no "Write all options into $CONFIG_FILE now (values are kept)?" "y"; then
+                update_config_file || exit 1
+            fi
+        else
+            echo -e "${YELLOW}⚠ Configuration incomplete (missing: $cfg_missing) - built-in defaults used. Complete it with: sudo $SCRIPT_PATH --update-config${NC}"
+        fi
+    fi
 fi
 
 if [[ "$RUN_MAIL_SETUP" == true ]]; then
