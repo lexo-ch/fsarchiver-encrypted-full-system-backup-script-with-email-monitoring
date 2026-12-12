@@ -11,7 +11,7 @@
 # - Intelligente Auswahl des optimalen Backup-Laufwerks
 # - Automatische Versionierung mit konfigurierbarer Anzahl zu behaltender Versionen
 # - Verschlüsselte Archive (optional)
-# - E-Mail-Benachrichtigungen über ssmtp (optional)
+# - E-Mail-Benachrichtigungen über msmtp (optional, übernimmt eine bestehende ssmtp-Einrichtung)
 # - Ausschluss bestimmter Pfade vom Backup
 # - ZSTD-Kompression mit konfigurierbarem Level
 # - Backup-Validierung (Dateigrösse und Existenz)
@@ -22,6 +22,7 @@
 # AUFRUF:
 #   sudo ./fsarchiver-full-backup-de.sh              Backup ausführen
 #   sudo ./fsarchiver-full-backup-de.sh --setup      Konfigurations-Assistent starten
+#   sudo ./fsarchiver-full-backup-de.sh --mail-setup E-Mail-Versand einrichten oder migrieren (msmtp)
 #   sudo ./fsarchiver-full-backup-de.sh --config F   Andere Konfigurationsdatei verwenden
 #   ./fsarchiver-full-backup-de.sh --help            Hilfe anzeigen
 #
@@ -66,7 +67,7 @@ BACKUP_LOG="/var/log/fsarchiver-bkp.log"
 # Passwort-Datei für verschlüsselte Archive (leer = keine Verschlüsselung)
 PASSWORD_FILE=""
 
-# E-Mail-Benachrichtigungen (Versand über ssmtp, siehe /etc/ssmtp/ssmtp.conf)
+# E-Mail-Benachrichtigungen (Versand über msmtp, siehe /etc/msmtprc; einrichten mit --mail-setup)
 MAIL_ENABLED=false
 MAIL_FROM=""
 MAIL_TO=""
@@ -384,6 +385,8 @@ CURRENT_BACKUP_FILE=""
 CURRENT_FSARCHIVER_PID=""
 SCRIPT_PATH="$(readlink -f "$0" 2>/dev/null || echo "$0")"
 RUN_SETUP=false
+RUN_MAIL_SETUP=false
+MAIL_BACKEND=""
 
 # Funktion zum Versenden einer E-Mail (nur wenn MAIL_ENABLED=true)
 # Parameter: $1 = Betreff, $2 = Inhalt (\n wird als Zeilenumbruch interpretiert)
@@ -395,11 +398,15 @@ send_mail() {
         return 0
     fi
 
-    if printf 'From: %s\nSubject: %s\nTo: %s\n\n%b\n' "$MAIL_FROM" "$subject" "$MAIL_TO" "$body" | ssmtp -t 2>/dev/null; then
+    # ssmtp nur als Übergangslösung, bis --mail-setup migriert hat
+    local sender=(msmtp -t)
+    [[ "${MAIL_BACKEND:-msmtp}" == ssmtp ]] && sender=(ssmtp -t)
+
+    if printf 'From: %s\nSubject: %s\nTo: %s\nContent-Type: text/plain; charset=UTF-8\n\n%b\n' "$MAIL_FROM" "$subject" "$MAIL_TO" "$body" | timeout 120 "${sender[@]}" 2>/dev/null; then
         echo -e "${GREEN}✓ E-Mail versendet an $MAIL_TO${NC}"
         return 0
     else
-        echo -e "${RED}✗ E-Mail konnte nicht versendet werden (ssmtp-Konfiguration prüfen)${NC}"
+        echo -e "${RED}✗ E-Mail konnte nicht versendet werden (prüfen mit: sudo $SCRIPT_PATH --mail-setup)${NC}"
         return 1
     fi
 }
@@ -412,6 +419,7 @@ Erstellt versionierte fsarchiver-Backups der konfigurierten Dateisysteme.
 
 Optionen:
   -s, --setup          Konfigurations-Assistent starten (erstellt oder ändert die Konfiguration)
+  -m, --mail-setup     E-Mail-Versand über msmtp einrichten (übernimmt eine bestehende ssmtp-Einrichtung)
   -c, --config DATEI   Konfigurationsdatei verwenden (Standard: /etc/fsarchiver-backup.conf)
   -h, --help           Diese Hilfe anzeigen
 
@@ -425,6 +433,9 @@ while (( $# > 0 )); do
     case "$1" in
         -s|--setup)
             RUN_SETUP=true
+            ;;
+        -m|--mail-setup)
+            RUN_MAIL_SETUP=true
             ;;
         -c|--config)
             shift
@@ -534,74 +545,539 @@ send_interrupted_mail_and_exit() {
 }
 
 
-# Funktion zur Überprüfung der SSMTP-Konfiguration
-check_ssmtp_configuration() {
-    echo -e "${BLUE}Überprüfe SSMTP-Konfiguration...${NC}"
-    
-    # Prüfen ob ssmtp installiert ist
-    if ! command -v ssmtp &> /dev/null; then
-        echo -e "${RED}FEHLER: ssmtp ist nicht installiert!${NC}"
-        echo -e "${RED}Installieren Sie ssmtp mit folgendem Befehl:${NC}"
-        echo -e "${YELLOW}sudo apt update && sudo apt install ssmtp${NC}"
-        echo ""
-        return 1
+#####################################################################
+# E-MAIL-VERSAND (msmtp, mit Migration vom nicht mehr gepflegten ssmtp)
+#####################################################################
+
+MSMTP_CONFIG="/etc/msmtprc"
+SSMTP_CONFIG="/etc/ssmtp/ssmtp.conf"
+# NixOS: /etc/msmtprc entsteht im für alle lesbaren Nix-Store, deshalb liegt
+# das Passwort in dieser nur für root lesbaren Datei und wird per passwordeval gelesen.
+NIXOS_MSMTP_PASSWORD_FILE="/etc/msmtp-password"
+
+# Gibt aus: nixos | debian | fedora | arch | suse | unknown
+detect_platform() {
+    if [[ -f /etc/NIXOS ]] || grep -qs '^ID=nixos' /etc/os-release; then
+        echo "nixos"
+    elif command -v apt-get &>/dev/null; then
+        echo "debian"
+    elif command -v dnf &>/dev/null; then
+        echo "fedora"
+    elif command -v pacman &>/dev/null; then
+        echo "arch"
+    elif command -v zypper &>/dev/null; then
+        echo "suse"
+    else
+        echo "unknown"
     fi
-    
-    # Prüfen ob Konfigurationsdatei existiert
-    local config_file="/etc/ssmtp/ssmtp.conf"
-    if [[ ! -f "$config_file" ]]; then
-        echo -e "${RED}FEHLER: SSMTP-Konfigurationsdatei nicht gefunden: $config_file${NC}"
-        echo -e "${RED}Erstellen Sie die Konfigurationsdatei und fügen Sie folgende Einstellungen hinzu:${NC}"
-        show_ssmtp_configuration_help
-        return 1
+}
+
+# Rückgabe 0, wenn eine ssmtp-Konfiguration mit Mailserver existiert
+ssmtp_is_configured() {
+    [[ -r "$SSMTP_CONFIG" ]] && grep -qi '^[[:space:]]*mailhub[[:space:]]*=' "$SSMTP_CONFIG"
+}
+
+# Rückgabe 0, wenn msmtp installiert ist und eine Systemkonfiguration hat
+msmtp_is_configured() {
+    command -v msmtp &>/dev/null && [[ -r "$MSMTP_CONFIG" ]] &&
+        grep -qE '^[[:space:]]*host[[:space:]]+' "$MSMTP_CONFIG"
+}
+
+# Wert eines ssmtp-Schlüssels (ssmtp ignoriert Gross-/Kleinschreibung). Der letzte gilt.
+ssmtp_value() {
+    local key="$1" line k v result=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" =~ ^[[:space:]]*# || "$line" != *=* ]] && continue
+        k="${line%%=*}"; v="${line#*=}"
+        k="${k//[[:space:]]/}"
+        v="${v%$'\r'}"
+        v="${v#"${v%%[![:space:]]*}"}"; v="${v%"${v##*[![:space:]]}"}"
+        [[ "${k,,}" == "${key,,}" ]] && result="$v"
+    done < "$SSMTP_CONFIG"
+    printf '%s' "$result"
+}
+
+# MS_* aus /etc/ssmtp/ssmtp.conf füllen
+load_ssmtp_settings() {
+    local hub starttls tls ca
+    hub=$(ssmtp_value mailhub)
+    MS_HOST="${hub%%:*}"
+    if [[ "$hub" == *:* ]]; then MS_PORT="${hub##*:}"; else MS_PORT=25; fi
+    [[ "$MS_PORT" =~ ^[0-9]{1,5}$ ]] || MS_PORT=25
+    MS_AUTH_USER=$(ssmtp_value AuthUser)
+    MS_PASSWORD=$(ssmtp_value AuthPass)
+    # services.ssmtp von NixOS hält das Passwort in einer eigenen Datei
+    local passfile
+    passfile=$(ssmtp_value AuthPassFile)
+    if [[ -z "$MS_PASSWORD" && -n "$passfile" && -r "$passfile" ]]; then
+        MS_PASSWORD=$(<"$passfile")
     fi
-    
-    # Prüfen ob wichtige Konfigurationsparameter gesetzt sind
-    local required_params=("mailhub" "AuthUser" "AuthPass")
-    local missing_params=()
-    
-    for param in "${required_params[@]}"; do
-        if ! grep -q "^$param=" "$config_file" 2>/dev/null; then
-            missing_params+=("$param")
+    MS_DOMAIN=$(ssmtp_value hostname)
+    starttls=$(ssmtp_value UseSTARTTLS)
+    tls=$(ssmtp_value UseTLS)
+    ca=$(ssmtp_value TLS_CA_File)
+    if [[ "${starttls,,}" == yes ]]; then
+        MS_TLS="starttls"
+    elif [[ "${tls,,}" == yes ]]; then
+        MS_TLS="tls"
+    else
+        MS_TLS="none"
+    fi
+    MS_TRUST="$ca"
+    if [[ "$MS_AUTH_USER" == *@* ]]; then
+        MS_FROM="$MS_AUTH_USER"
+    else
+        MS_FROM="$MS_FALLBACK_FROM"
+    fi
+}
+
+# Reine Adresse aus "Name <adresse>" oder "adresse"
+mail_address_of() {
+    local s="$1"
+    if [[ "$s" == *"<"*">"* ]]; then
+        s="${s##*<}"; s="${s%%>*}"
+    fi
+    printf '%s' "$s"
+}
+
+# Wert für msmtprc quotieren. msmtp 1.8.24 entfernt nur die äusseren
+# Anführungszeichen und kennt keine Escapes (gemessen: "a\\b" wird als a\\b gelesen).
+msmtp_quote() {
+    printf '"%s"' "$1"
+}
+
+# Passwort für die Anzeige maskieren
+mask_secret() {
+    local s="$1"
+    (( ${#s} == 0 )) && { printf '%s' "(keines)"; return; }
+    printf '%s' "${s:0:1}$(printf '%*s' $(( ${#s} - 1 )) '' | tr ' ' '*')"
+}
+
+# msmtp-Konfiguration aus MS_* auf stdout schreiben (Passwort in der Datei; NixOS nutzt print_nixos_msmtp_block)
+generate_msmtprc() {
+    echo "# msmtp-Konfiguration für $(basename "$SCRIPT_PATH")"
+    echo "# Geschrieben von der Mail-Einrichtung am $(date '+%d.%m.%Y %H:%M:%S')"
+    echo "defaults"
+    if [[ "$MS_TLS" == none ]]; then
+        echo "tls            off"
+    else
+        echo "tls            on"
+        # Ohne tls_trust_file nutzt msmtp den System-Zertifikatsspeicher (Pfad je Distribution verschieden)
+        [[ -n "$MS_TRUST" ]] && echo "tls_trust_file $(msmtp_quote "$MS_TRUST")"
+        if [[ "$MS_TLS" == starttls ]]; then
+            echo "tls_starttls   on"
+        else
+            echo "tls_starttls   off"
         fi
+    fi
+    echo "timeout        30"
+    echo ""
+    echo "account        default"
+    echo "host           $(msmtp_quote "$MS_HOST")"
+    echo "port           $MS_PORT"
+    [[ -n "$MS_DOMAIN" ]] && echo "domain         $(msmtp_quote "$MS_DOMAIN")"
+    echo "from           $(msmtp_quote "$MS_FROM")"
+    if [[ -n "$MS_AUTH_USER" ]]; then
+        echo "auth           on"
+        echo "user           $(msmtp_quote "$MS_AUTH_USER")"
+        echo "password       $(msmtp_quote "$MS_PASSWORD")"
+    else
+        echo "auth           off"
+    fi
+}
+
+# Nix-String-Literal: escapt \, " und ${
+nix_string() {
+    local s="${1//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//\$\{/\\\$\{}"
+    printf '"%s"' "$s"
+}
+
+# NixOS: configuration.nix-Block, gleichwertig zu generate_msmtprc
+print_nixos_msmtp_block() {
+    echo "  programs.msmtp = {"
+    echo "    enable = true;"
+    echo "    accounts.default = {"
+    echo "      host = $(nix_string "$MS_HOST");"
+    echo "      port = $MS_PORT;"
+    if [[ "$MS_TLS" == none ]]; then
+        echo "      tls = \"off\";"
+    else
+        echo "      tls = \"on\";"
+        echo "      tls_starttls = \"$([[ "$MS_TLS" == starttls ]] && echo on || echo off)\";"
+        [[ -n "$MS_TRUST" ]] && echo "      tls_trust_file = $(nix_string "$MS_TRUST");"
+    fi
+    [[ -n "$MS_DOMAIN" ]] && echo "      domain = $(nix_string "$MS_DOMAIN");"
+    echo "      from = $(nix_string "$MS_FROM");"
+    if [[ -n "$MS_AUTH_USER" ]]; then
+        echo "      auth = \"on\";"
+        echo "      user = $(nix_string "$MS_AUTH_USER");"
+        echo "      passwordeval = \"cat $NIXOS_MSMTP_PASSWORD_FILE\";"
+    else
+        echo "      auth = \"off\";"
+    fi
+    echo "    };"
+    echo "  };"
+}
+
+# msmtp installieren (fragt vorher). NixOS: Deklaration zeigen und auf den Rebuild warten.
+ensure_msmtp_installed() {
+    local platform="$1"
+    command -v msmtp &>/dev/null && { echo -e "${GREEN}✓ msmtp ist installiert${NC}"; return 0; }
+    echo -e "${YELLOW}msmtp ist noch nicht installiert.${NC}"
+    local cmd=""
+    case "$platform" in
+        debian) cmd="apt-get update && apt-get install -y msmtp ca-certificates" ;;
+        fedora) cmd="dnf install -y msmtp ca-certificates" ;;
+        arch)   cmd="pacman -S --noconfirm msmtp ca-certificates" ;;
+        suse)   cmd="zypper --non-interactive install msmtp ca-certificates" ;;
+        nixos)
+            echo "NixOS installiert Pakete deklarativ. Der vollständige Block für"
+            echo "/etc/nixos/configuration.nix wird am Ende der Mail-Einrichtung angezeigt;"
+            echo "er installiert auch msmtp (programs.msmtp.enable)."
+            return 2
+            ;;
+        *)
+            echo -e "${RED}Unbekannter Paketmanager. Bitte msmtp manuell installieren und die Mail-Einrichtung erneut starten.${NC}"
+            return 1
+            ;;
+    esac
+    if ! wizard_yes_no "Jetzt installieren: $cmd ?" "j"; then
+        echo -e "${YELLOW}msmtp wurde nicht installiert.${NC}"
+        return 1
+    fi
+    if bash -c "$cmd" && command -v msmtp &>/dev/null; then
+        echo -e "${GREEN}✓ msmtp installiert ($(msmtp --version | head -n1))${NC}"
+        return 0
+    fi
+    echo -e "${RED}✗ Installation fehlgeschlagen. Bitte msmtp manuell installieren.${NC}"
+    return 1
+}
+
+# Server-Einstellungen abfragen, MS_* als Vorschläge
+mail_ask_server_settings() {
+    local choice default_choice pw pw2
+    while true; do
+        MS_HOST=$(wizard_ask "SMTP-Server (z.B. mail.example.com)" "$MS_HOST")
+        [[ "$MS_HOST" =~ ^[A-Za-z0-9.-]+$ ]] && break
+        echo -e "${YELLOW}  Bitte einen Hostnamen ohne Protokoll und Port eingeben.${NC}"
     done
-    
-    if [[ ${#missing_params[@]} -gt 0 ]]; then
-        echo -e "${RED}FEHLER: Fehlende SSMTP-Konfigurationsparameter in $config_file:${NC}"
-        for param in "${missing_params[@]}"; do
-            echo -e "${RED}  - $param${NC}"
+    case "$MS_TLS" in tls) default_choice=2 ;; none) default_choice=3 ;; *) default_choice=1 ;; esac
+    echo "  Verschlüsselung:"
+    echo "    1) STARTTLS (meist Port 587) - empfohlen"
+    echo "    2) SSL/TLS  (meist Port 465)"
+    echo "    3) keine    (Port 25, nur in einem vertrauenswürdigen Netz)"
+    choice=$(wizard_number "Auswahl" "$default_choice" 1 3)
+    case "$choice" in
+        1) MS_TLS="starttls"; [[ -z "$MS_PORT" || "$MS_PORT" == 465 ]] && MS_PORT=587 ;;
+        2) MS_TLS="tls";      [[ -z "$MS_PORT" || "$MS_PORT" == 587 || "$MS_PORT" == 25 ]] && MS_PORT=465 ;;
+        3) MS_TLS="none";     [[ -z "$MS_PORT" ]] && MS_PORT=25 ;;
+    esac
+    MS_PORT=$(wizard_number "Port" "$MS_PORT" 1 65535)
+    MS_AUTH_USER=$(wizard_ask "SMTP-Benutzername (leer = ohne Anmeldung)" "$MS_AUTH_USER")
+    if [[ "$MS_TLS" == none && -n "$MS_AUTH_USER" ]]; then
+        echo -e "${YELLOW}  Warnung: Ohne Verschlüsselung sendet msmtp das Passwort nicht im Klartext.${NC}"
+        echo -e "${YELLOW}  STARTTLS oder SSL/TLS wählen, wenn der Server eine Anmeldung verlangt.${NC}"
+    fi
+    if [[ -n "$MS_AUTH_USER" ]]; then
+        while true; do
+            if [[ -n "$MS_PASSWORD" ]]; then
+                IFS= read -r -s -p "$(echo -e "${BLUE}?${NC} SMTP-Passwort [Enter = $(mask_secret "$MS_PASSWORD") behalten]: ")" pw </dev/tty
+                echo ""
+                [[ -z "$pw" ]] && break
+            else
+                IFS= read -r -s -p "$(echo -e "${BLUE}?${NC} SMTP-Passwort: ")" pw </dev/tty
+                echo ""
+                [[ -z "$pw" ]] && { echo -e "${YELLOW}  Das Passwort darf nicht leer sein.${NC}"; continue; }
+            fi
+            IFS= read -r -s -p "$(echo -e "${BLUE}?${NC} Passwort wiederholen: ")" pw2 </dev/tty
+            echo ""
+            if [[ "$pw" == "$pw2" ]]; then
+                MS_PASSWORD="$pw"
+                break
+            fi
+            echo -e "${YELLOW}  Die Passwörter stimmen nicht überein.${NC}"
         done
-        echo ""
-        echo -e "${RED}Fügen Sie die fehlenden Parameter hinzu:${NC}"
-        show_ssmtp_configuration_help
-        return 1
+    else
+        MS_PASSWORD=""
     fi
-    
-    # Prüfen ob Konfigurationsdatei lesbar ist
-    if [[ ! -r "$config_file" ]]; then
-        echo -e "${RED}FEHLER: SSMTP-Konfigurationsdatei ist nicht lesbar: $config_file${NC}"
-        echo -e "${YELLOW}Stellen Sie sicher, dass die Datei die richtigen Berechtigungen hat:${NC}"
-        echo -e "${YELLOW}sudo chmod 644 $config_file${NC}"
-        return 1
+    if [[ -z "$MS_FROM" ]]; then
+        if [[ "$MS_AUTH_USER" == *@* ]]; then MS_FROM="$MS_AUTH_USER"; else MS_FROM="$MS_FALLBACK_FROM"; fi
     fi
-    
-    echo -e "${GREEN}✓ SSMTP ist installiert und konfiguriert${NC}"
+    while true; do
+        MS_FROM=$(wizard_ask "Absenderadresse für den Versand (die meisten Anbieter verlangen die Login-Adresse)" "$MS_FROM")
+        [[ "$MS_FROM" == ?*@?*.?* ]] && break
+        echo -e "${YELLOW}  Bitte eine gültige E-Mail-Adresse eingeben.${NC}"
+    done
+}
+
+# MS_* anzeigen (Passwort maskiert)
+mail_show_settings() {
+    local tls_label
+    case "$MS_TLS" in starttls) tls_label="STARTTLS" ;; tls) tls_label="SSL/TLS" ;; *) tls_label="keine" ;; esac
+    echo "  Server:          $MS_HOST:$MS_PORT"
+    echo "  Verschlüsselung: $tls_label"
+    echo "  Benutzer:        ${MS_AUTH_USER:-(ohne Anmeldung)}"
+    [[ -n "$MS_AUTH_USER" ]] && echo "  Passwort:        $(mask_secret "$MS_PASSWORD")"
+    echo "  Absender:        $MS_FROM"
+    [[ -n "$MS_DOMAIN" ]] && echo "  EHLO-Name:       $MS_DOMAIN"
     return 0
 }
 
-# Funktion zur Anzeige der SSMTP-Konfigurationshilfe
-show_ssmtp_configuration_help() {
-    echo -e "${YELLOW}Bearbeiten Sie /etc/ssmtp/ssmtp.conf und setzen Sie folgende Optionen:${NC}"
-    echo -e "${YELLOW}mailhub=ihr-mailserver.tld:587${NC}"
-    echo -e "${YELLOW}hostname=ihr-gewünschter-hostname${NC}"
-    echo -e "${YELLOW}FromLineOverride=YES${NC}"
-    echo -e "${YELLOW}UseSTARTTLS=YES${NC}"
-    echo -e "${YELLOW}UseTLS=NO${NC}"
-    echo -e "${YELLOW}AuthUser=ihr-benutzername@ihre-domain.tld${NC}"
-    echo -e "${YELLOW}AuthPass=ihr-email-account-passwort${NC}"
+# Verbindungstest gegen eine Konfigurationsdatei. $1 = Datei
+# Prüft DNS, TCP, TLS und Zertifikat (msmtp --serverinfo, ohne Anmeldung).
+mail_test_connection() {
+    local cfg="$1" out
+    echo -e "${BLUE}Teste Verbindung zu $MS_HOST:$MS_PORT...${NC}"
+    if out=$(timeout 40 msmtp -C "$cfg" --serverinfo 2>&1); then
+        echo -e "${GREEN}✓ Server erreichbar, Verschlüsselung und Zertifikat OK${NC}"
+        return 0
+    fi
+    echo -e "${RED}✗ Verbindungstest fehlgeschlagen:${NC}"
+    printf '%s\n' "$out" | sed 's/^/    /' | head -n 15
+    if [[ "$out" == *"STARTTLS"* && "$MS_TLS" == starttls ]]; then
+        echo -e "${YELLOW}  Hinweis: Der Server bietet auf diesem Port kein STARTTLS an - SSL/TLS auf Port 465 versuchen.${NC}"
+    elif [[ "$out" == *"TLS"* && "$MS_TLS" == tls ]]; then
+        echo -e "${YELLOW}  Hinweis: Der Port erwartet eventuell STARTTLS - STARTTLS auf Port 587 versuchen.${NC}"
+    fi
+    return 1
+}
+
+# Test-E-Mail über eine Konfigurationsdatei senden (prüft Anmeldung und Zustellung).
+# $1 = Datei, $2 = Empfänger, $3 = From-Header
+mail_send_test() {
+    local cfg="$1" to="$2" from="$3" out
+    echo -e "${BLUE}Sende Test-E-Mail an $to...${NC}"
+    if out=$(printf 'From: %s\nTo: %s\nSubject: %s\nContent-Type: text/plain; charset=UTF-8\n\n%s\n' \
+            "$from" "$to" "[TEST] fsarchiver-Backup auf $(hostname)" \
+            "Dies ist eine Test-E-Mail der Mail-Einrichtung des fsarchiver-Backups. Der Versand über msmtp funktioniert." |
+            timeout 60 msmtp -C "$cfg" -t 2>&1); then
+        echo -e "${GREEN}✓ Test-E-Mail vom Server angenommen. Bitte den Posteingang von $to prüfen.${NC}"
+        return 0
+    fi
+    echo -e "${RED}✗ Test-E-Mail fehlgeschlagen:${NC}"
+    printf '%s\n' "$out" | sed 's/^/    /' | head -n 15
+    [[ "$out" == *"authentication"* || "$out" == *"535"* ]] &&
+        echo -e "${YELLOW}  Hinweis: Benutzername oder Passwort wurden abgelehnt.${NC}"
+    return 1
+}
+
+# Endgültige msmtp-Konfiguration schreiben (ohne NixOS): root, 0600, alte Datei als .bak
+mail_write_msmtprc() {
+    local tmp
+    tmp=$(mktemp "/etc/.msmtprc.XXXXXX") || return 1
+    chmod 600 "$tmp"
+    generate_msmtprc > "$tmp" || { rm -f "$tmp"; return 1; }
+    chown root:root "$tmp" 2>/dev/null
+    if [[ -e "$MSMTP_CONFIG" ]]; then
+        cp -p "$MSMTP_CONFIG" "$MSMTP_CONFIG.bak" &&
+            echo "  Bisherige Konfiguration gesichert als $MSMTP_CONFIG.bak"
+    fi
+    mv -f "$tmp" "$MSMTP_CONFIG"
+}
+
+# NixOS: Passwortdatei plus configuration.nix-Block, dann auf den Rebuild warten
+mail_finish_nixos() {
+    local tmp
+    if [[ -n "$MS_AUTH_USER" ]]; then
+        tmp=$(mktemp "/etc/.msmtp-password.XXXXXX") || return 1
+        printf '%s' "$MS_PASSWORD" > "$tmp" || { rm -f -- "$tmp"; return 1; }
+        chown root:root "$tmp" 2>/dev/null
+        mv -f "$tmp" "$NIXOS_MSMTP_PASSWORD_FILE" || { rm -f -- "$tmp"; return 1; }
+        echo -e "${GREEN}✓ Passwort gespeichert in $NIXOS_MSMTP_PASSWORD_FILE (nur root, nie im Nix-Store)${NC}"
+    fi
     echo ""
-    echo -e "${YELLOW}Beispiel-Befehl zum Bearbeiten:${NC}"
-    echo -e "${YELLOW}sudo nano /etc/ssmtp/ssmtp.conf${NC}"
+    echo -e "${GREEN}Diesen Block in /etc/nixos/configuration.nix einfügen:${NC}"
+    echo ""
+    print_nixos_msmtp_block
+    echo ""
+    if ssmtp_is_configured; then
+        echo -e "${YELLOW}Im selben Schritt services.ssmtp entfernen - ssmtp und msmtp stellen beide sendmail bereit, sonst scheitert der Rebuild.${NC}"
+    fi
+    echo "Danach ausführen:  sudo nixos-rebuild switch"
+    while true; do
+        wizard_yes_no "Rebuild erledigt - Konfiguration jetzt prüfen?" "j" || return 1
+        # Nur die neue Konfiguration zählt: sie muss den eingegebenen Server nennen
+        if msmtp_is_configured && grep -qE "^[[:space:]]*host[[:space:]]+\"?${MS_HOST//./\\.}\"?[[:space:]]*$" "$MSMTP_CONFIG"; then
+            return 0
+        fi
+        echo -e "${YELLOW}  msmtp oder die neue $MSMTP_CONFIG (Server $MS_HOST) fehlt noch. Wurde der Block eingefügt und war der Rebuild erfolgreich?${NC}"
+    done
+}
+
+# Nach erfolgreicher Migration anbieten, ssmtp zu entfernen (Standard: behalten)
+mail_offer_ssmtp_removal() {
+    local platform="$1" cmd=""
+    command -v ssmtp &>/dev/null || return 0
+    case "$platform" in
+        # Ohne -y: der Paketmanager zeigt abhängige Pakete (mailx, logwatch ...) und fragt nach
+        debian) cmd="apt-get remove ssmtp" ;;
+        fedora) cmd="dnf remove ssmtp" ;;
+        arch)   cmd="pacman -R ssmtp" ;;
+        suse)   cmd="zypper remove ssmtp" ;;
+        nixos)
+            echo "  ssmtp kann aus configuration.nix entfernt werden (services.ssmtp / environment.systemPackages)."
+            return 0
+            ;;
+        *) return 0 ;;
+    esac
+    echo "  Dieses Script benötigt ssmtp nicht mehr."
+    echo "  Hinweis: Andere Programme versenden eventuell noch über das sendmail von ssmtp."
+    if wizard_yes_no "ssmtp jetzt deinstallieren ($cmd)?" "n"; then
+        bash -c "$cmd" && echo -e "${GREEN}✓ ssmtp entfernt${NC}"
+    fi
+    return 0
+}
+
+# Interaktive Mail-Einrichtung: migriert ssmtp oder richtet msmtp neu ein.
+# $1 = Test-Empfänger, $2 = From-Header. Rückgabe 0, wenn msmtp funktioniert.
+run_mail_setup() {
+    local test_to="$1" test_from="$2"
+    local platform action migrating=false test_sent=false
+    platform=$(detect_platform)
+    MS_HOST="" MS_PORT="" MS_TLS="starttls" MS_AUTH_USER="" MS_PASSWORD="" MS_FROM="" MS_DOMAIN=""
+    MS_TRUST=""
+    MS_FALLBACK_FROM=$(mail_address_of "$test_from")
+    # Die Test-Konfiguration enthält das Passwort im Klartext: bei jedem Ende löschen
+    trap 'rm -f -- "${MAIL_TMPCFG:-}"' EXIT
+
+    echo ""
+    echo -e "${GREEN}--- E-Mail-Versand (msmtp) ---${NC}"
+    if msmtp_is_configured; then
+        echo -e "${GREEN}✓ msmtp ist bereits eingerichtet ($MSMTP_CONFIG).${NC}"
+        if ! wizard_yes_no "msmtp neu einrichten?" "n"; then
+            MS_HOST=$(awk '$1 == "host" {gsub(/"/, "", $2); print $2}' "$MSMTP_CONFIG" | tail -n1)
+            MS_PORT=$(awk '$1 == "port" {print $2}' "$MSMTP_CONFIG" | tail -n1)
+            mail_final_check "$test_to" "$test_from" false "$platform"
+            return $?
+        fi
+    elif ssmtp_is_configured; then
+        echo -e "${YELLOW}Eine ssmtp-Konfiguration wurde gefunden ($SSMTP_CONFIG).${NC}"
+        echo "ssmtp wird nicht mehr gepflegt. Dieses Script versendet jetzt über msmtp."
+        if wizard_yes_no "ssmtp-Einstellungen in msmtp übernehmen?" "j"; then
+            load_ssmtp_settings
+            migrating=true
+            echo "In ssmtp gefundene Einstellungen:"
+            mail_show_settings
+        fi
+    fi
+
+    ensure_msmtp_installed "$platform"
+    local install_rc=$?
+    if (( install_rc == 1 )); then
+        echo -e "${YELLOW}msmtp installieren und erneut ausführen: sudo $SCRIPT_PATH --mail-setup${NC}"
+        return 1
+    fi
+
+    while true; do
+        if [[ "$migrating" == true && ( -z "$MS_AUTH_USER" || -n "$MS_PASSWORD" ) ]] &&
+            wizard_yes_no "Diese Einstellungen unverändert verwenden?" "j"; then
+            :
+        else
+            mail_ask_server_settings
+        fi
+        migrating=false
+        echo ""
+        echo "Einstellungen:"
+        mail_show_settings
+
+        if ! command -v msmtp &>/dev/null; then
+            # NixOS vor dem Rebuild: msmtp kann noch nicht getestet werden
+            echo -e "${YELLOW}msmtp ist noch nicht verfügbar - der Test läuft nach dem Rebuild.${NC}"
+            break
+        fi
+
+        MAIL_TMPCFG=$(mktemp) || return 1
+        chmod 600 "$MAIL_TMPCFG"
+        generate_msmtprc > "$MAIL_TMPCFG"
+        local ok=true
+        mail_test_connection "$MAIL_TMPCFG" || ok=false
+        if [[ "$ok" == true ]] && wizard_yes_no "Test-E-Mail an $test_to senden?" "j"; then
+            if mail_send_test "$MAIL_TMPCFG" "$test_to" "$test_from"; then test_sent=true; else ok=false; fi
+        fi
+        rm -f -- "$MAIL_TMPCFG"
+        MAIL_TMPCFG=""
+        [[ "$ok" == true ]] && break
+
+        echo "  1) Einstellungen ändern und erneut testen"
+        echo "  2) Trotzdem speichern"
+        echo "  3) Mail-Einrichtung abbrechen"
+        action=$(wizard_number "Auswahl" 1 1 3)
+        case "$action" in
+            1) continue ;;
+            2) break ;;
+            3) return 1 ;;
+        esac
+    done
+
+    if [[ "$platform" == nixos ]]; then
+        mail_finish_nixos || { echo -e "${YELLOW}Später abschliessen mit: sudo $SCRIPT_PATH --mail-setup${NC}"; return 1; }
+    else
+        mail_write_msmtprc || { echo -e "${RED}✗ $MSMTP_CONFIG konnte nicht geschrieben werden${NC}"; return 1; }
+        echo -e "${GREEN}✓ $MSMTP_CONFIG geschrieben (nur root, 0600)${NC}"
+    fi
+    mail_final_check "$test_to" "$test_from" "$test_sent" "$platform"
+}
+
+# Abschlussprüfung der aktiven /etc/msmtprc, optionale Test-E-Mail, Angebot ssmtp zu entfernen.
+# $1 = Test-Empfänger, $2 = From-Header, $3 = Test-E-Mail schon gesendet (true/false), $4 = Plattform
+mail_final_check() {
+    local test_to="$1" test_from="$2" test_sent="$3" platform="$4"
+    # msmtp -C verweigert eine Datei mit Passwort und Gruppenrechten (gemessen: 0640 scheitert)
+    if [[ -f "$MSMTP_CONFIG" && ! -L "$MSMTP_CONFIG" ]] && grep -qE '^[[:space:]]*password[[:space:]]' "$MSMTP_CONFIG" &&
+        (( 8#$(stat -c %a "$MSMTP_CONFIG") & 8#077 )); then
+        wizard_yes_no "msmtp liest eine Konfiguration mit Passwort nur mit 0600. Rechte jetzt korrigieren (chmod 600 $MSMTP_CONFIG)?" "j" && chmod 600 "$MSMTP_CONFIG"
+    fi
+    echo ""
+    echo -e "${BLUE}Abschlussprüfung der aktiven Konfiguration:${NC}"
+    if check_mail_configuration && [[ "$MAIL_BACKEND" == msmtp ]] && mail_test_connection "$MSMTP_CONFIG"; then
+        if [[ "$test_sent" != true ]] && wizard_yes_no "Test-E-Mail an $test_to senden?" "j"; then
+            mail_send_test "$MSMTP_CONFIG" "$test_to" "$test_from" || { echo -e "${RED}✗ Die aktive Konfiguration funktioniert noch nicht - erneut ausführen: sudo $SCRIPT_PATH --mail-setup${NC}"; return 1; }
+        fi
+        echo -e "${GREEN}✓ E-Mail-Versand über msmtp ist bereit${NC}"
+    else
+        echo -e "${RED}✗ Die aktive Konfiguration funktioniert noch nicht - erneut ausführen: sudo $SCRIPT_PATH --mail-setup${NC}"
+        return 1
+    fi
+    ssmtp_is_configured && mail_offer_ssmtp_removal "$platform"
+    return 0
+}
+
+# E-Mail-Versand vor einem Backup prüfen. Setzt MAIL_BACKEND (msmtp | ssmtp).
+# ssmtp ist nur eine Übergangslösung, damit bestehende Cron-Jobs weiter melden.
+check_mail_configuration() {
+    local perms owner
+    MAIL_BACKEND=""
+    if msmtp_is_configured; then
+        if [[ ! -L "$MSMTP_CONFIG" ]] && grep -qE '^[[:space:]]*password[[:space:]]' "$MSMTP_CONFIG"; then
+            perms=$(stat -c %a "$MSMTP_CONFIG" 2>/dev/null)
+            owner=$(stat -c %u "$MSMTP_CONFIG" 2>/dev/null)
+            if [[ "$owner" != 0 ]] || (( 8#$perms & 8#007 )); then
+                echo -e "${RED}FEHLER: $MSMTP_CONFIG enthält ein Passwort, ist aber für alle lesbar.${NC}"
+                echo -e "${YELLOW}Behebung: sudo chown root:root $MSMTP_CONFIG && sudo chmod 600 $MSMTP_CONFIG${NC}"
+                return 1
+            fi
+            (( 8#$perms & 8#070 )) &&
+                echo -e "${YELLOW}⚠ $MSMTP_CONFIG ist für seine Gruppe lesbar - empfohlen: sudo chmod 600 $MSMTP_CONFIG${NC}"
+        fi
+        MAIL_BACKEND="msmtp"
+        echo -e "${GREEN}✓ msmtp ist installiert und eingerichtet${NC}"
+        return 0
+    fi
+    if command -v ssmtp &>/dev/null && ssmtp_is_configured; then
+        MAIL_BACKEND="ssmtp"
+        echo -e "${YELLOW}⚠ E-Mails werden noch über ssmtp versendet, das nicht mehr gepflegt wird.${NC}"
+        echo -e "${YELLOW}  Auf msmtp umstellen mit: sudo $SCRIPT_PATH --mail-setup${NC}"
+        return 0
+    fi
+    if ! command -v msmtp &>/dev/null; then
+        echo -e "${RED}FEHLER: msmtp ist nicht installiert.${NC}"
+    else
+        echo -e "${RED}FEHLER: keine brauchbare msmtp-Konfiguration ($MSMTP_CONFIG).${NC}"
+    fi
+    echo -e "${YELLOW}E-Mail-Versand einrichten mit: sudo $SCRIPT_PATH --mail-setup${NC}"
+    return 1
 }
 
 #####################################################################
@@ -964,14 +1440,8 @@ wizard_select_mail() {
     WZ_MAIL_FROM="${MAIL_FROM:-}"
     WZ_MAIL_TO="${MAIL_TO:-}"
 
-    if ! wizard_yes_no "E-Mail-Benachrichtigungen über ssmtp aktivieren?" "$default"; then
+    if ! wizard_yes_no "E-Mail-Benachrichtigungen aktivieren?" "$default"; then
         return 0
-    fi
-
-    if ! check_ssmtp_configuration; then
-        echo -e "${YELLOW}  E-Mails funktionieren erst, wenn ssmtp eingerichtet ist.${NC}"
-        echo -e "${YELLOW}  Solange ssmtp fehlt, bricht das Backup mit einem Hinweis ab.${NC}"
-        wizard_yes_no "Trotzdem aktivieren?" "n" || return 0
     fi
 
     WZ_MAIL_ENABLED=true
@@ -982,9 +1452,18 @@ wizard_select_mail() {
     done
     WZ_MAIL_FROM=$(wizard_ask "Absender (Name <adresse>)" "${WZ_MAIL_FROM:-fsarchiver-backup <root@$(hostname -f 2>/dev/null || hostname)>}")
 
-    if command -v ssmtp &>/dev/null && wizard_yes_no "Test-E-Mail senden?" "n"; then
-        local MAIL_ENABLED=true MAIL_TO="$WZ_MAIL_TO" MAIL_FROM="$WZ_MAIL_FROM"
-        send_mail "[TEST] fsarchiver-Backup auf $(hostname)" "Dies ist eine Test-E-Mail des Konfigurations-Assistenten."
+    if ! run_mail_setup "$WZ_MAIL_TO" "$WZ_MAIL_FROM"; then
+        if ! msmtp_is_configured && command -v ssmtp &>/dev/null && ssmtp_is_configured; then
+            echo -e "${YELLOW}  Nicht migriert - E-Mails gehen weiter über ssmtp, bis: sudo $SCRIPT_PATH --mail-setup${NC}"
+            return 0
+        fi
+        if msmtp_is_configured; then
+            echo -e "${YELLOW}  Die bestehende msmtp-Konfiguration bleibt in Gebrauch. Prüfen mit: sudo $SCRIPT_PATH --mail-setup${NC}"
+            return 0
+        fi
+        echo -e "${YELLOW}  Der E-Mail-Versand ist noch nicht bereit. Solange er fehlt, bricht das Backup mit einem Hinweis ab.${NC}"
+        echo -e "${YELLOW}  Später abschliessen mit: sudo $SCRIPT_PATH --mail-setup${NC}"
+        wizard_yes_no "E-Mail-Benachrichtigungen trotzdem aktivieren?" "n" || WZ_MAIL_ENABLED=false
     fi
 }
 
@@ -1181,6 +1660,20 @@ if [[ -f "$CONFIG_FILE" ]]; then
     CONFIG_LOADED=true
 fi
 
+if [[ "$RUN_MAIL_SETUP" == true ]]; then
+    if [[ ! -t 0 ]] && ! { : </dev/tty; } 2>/dev/null; then
+        echo -e "${RED}Die Mail-Einrichtung benötigt ein Terminal.${NC}" >&2
+        exit 1
+    fi
+    mail_to="${MAIL_TO:-}"
+    while [[ "$mail_to" != ?*@?*.?* ]]; do
+        mail_to=$(wizard_ask "Empfänger-Adresse für die Test-E-Mail" "$mail_to")
+    done
+    [[ "$CONFIG_LOADED" == true && "${MAIL_ENABLED:-false}" != true ]] && echo -e "${YELLOW}ℹ E-Mail-Benachrichtigungen sind in der Konfiguration deaktiviert - aktivieren mit: sudo $SCRIPT_PATH --setup${NC}"
+    run_mail_setup "$mail_to" "${MAIL_FROM:-fsarchiver-backup <root@$(hostname -f 2>/dev/null || hostname)>}"
+    exit $?
+fi
+
 if [[ "$RUN_SETUP" == true ]]; then
     run_setup_wizard || exit 1
     # shellcheck source=/dev/null
@@ -1207,21 +1700,29 @@ fi
 
 validate_config || exit 1
 
-# Signal Handler erst jetzt einrichten (der Assistent soll mit CTRL+C
-# ohne Abbruch-E-Mail beendet werden können)
-# Behandelt SIGINT (Ctrl+C), SIGTERM (Beendigung), und SIGHUP (Terminal closed)
-trap 'cleanup_on_interrupt; send_interrupted_mail_and_exit' SIGINT SIGTERM SIGHUP
-
-# SSMTP-Konfiguration prüfen (nur wenn E-Mail-Benachrichtigungen aktiviert sind)
+# E-Mail-Versand prüfen (nur wenn E-Mail-Benachrichtigungen aktiviert sind)
 if [[ "$MAIL_ENABLED" == true ]]; then
-    if ! check_ssmtp_configuration; then
-        echo -e "${RED}Kritischer Fehler: E-Mail ist aktiviert, aber ssmtp ist nicht ordnungsgemäss eingerichtet.${NC}"
-        echo -e "${RED}Entweder ssmtp einrichten oder E-Mail im Assistenten deaktivieren: sudo $SCRIPT_PATH --setup${NC}"
+    # Interaktiver Aufruf mit verbliebener ssmtp-Einrichtung: Migration gleich anbieten
+    if ! msmtp_is_configured && ssmtp_is_configured && [[ -t 0 && -t 1 ]]; then
+        echo -e "${YELLOW}E-Mails werden noch über ssmtp versendet, das nicht mehr gepflegt wird.${NC}"
+        if wizard_yes_no "Jetzt auf msmtp umstellen?" "j"; then
+            run_mail_setup "$MAIL_TO" "$MAIL_FROM" || msmtp_is_configured ||
+                echo -e "${YELLOW}Migration nicht abgeschlossen - für diesen Lauf bleibt ssmtp in Gebrauch.${NC}"
+        fi
+    fi
+    if ! check_mail_configuration; then
+        echo -e "${RED}Kritischer Fehler: E-Mail ist aktiviert, aber der E-Mail-Versand ist nicht ordnungsgemäss eingerichtet.${NC}"
+        echo -e "${RED}Einrichten mit: sudo $SCRIPT_PATH --mail-setup (oder E-Mail deaktivieren: --setup)${NC}"
         exit 1
     fi
 else
     echo -e "${YELLOW}ℹ E-Mail-Benachrichtigungen deaktiviert${NC}"
 fi
+
+# Signal Handler erst jetzt einrichten (Assistent und Mail-Einrichtung sollen mit
+# CTRL+C ohne Abbruch-E-Mail beendet werden können)
+# Behandelt SIGINT (Ctrl+C), SIGTERM (Beendigung) und SIGHUP (Terminal geschlossen)
+trap 'cleanup_on_interrupt; send_interrupted_mail_and_exit' SIGINT SIGTERM SIGHUP
 
 #####################################################################
 # FSARCHIVER MOUNT-POINT CLEANUP FUNKTIONEN

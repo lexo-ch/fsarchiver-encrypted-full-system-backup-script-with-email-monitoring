@@ -23,7 +23,7 @@ This repository contains a powerful, open-source bash script for creating secure
 ## Main Components
 
 1. **FSArchiver**: The core backup utility, known for its efficiency and security features
-2. **SSMTP**: Handles email notifications with automatic configuration validation
+2. **msmtp**: Sends the email notifications; `--mail-setup` sets it up with connection and test-mail checks and migrates an existing ssmtp configuration
 3. **Drive Detection**: UUID-based local drive detection and network path recognition
 4. **Version Management**: Automatic cleanup of old backup versions with configurable retention
 5. **Error Handling**: Multi-layer error detection including exit codes, log analysis, and file validation
@@ -36,7 +36,7 @@ This repository contains a powerful, open-source bash script for creating secure
 
 - A Linux system with root access
 - FSArchiver installed (`sudo apt install fsarchiver` on Debian-based systems)
-- SSMTP installed and configured for email notifications (`sudo apt install ssmtp`)
+- msmtp for email notifications - the script offers to install it (`apt`, `dnf`, `pacman`, `zypper`; on NixOS it prints the `programs.msmtp` block for `configuration.nix`)
 
 ### Installation
 
@@ -61,12 +61,12 @@ This repository contains a powerful, open-source bash script for creating secure
 - `EXCLUDE_PATHS`: Comprehensive list of paths to exclude from backups (pre-configured)
 - `ZSTD_COMPRESSION_VALUE`: Adjust compression level (0-22, default: 5)
 
-3. **Configure SSMTP**: Edit `/etc/ssmtp/ssmtp.conf` with your email server settings
-4. Save and exit the editor
+3. Save and exit the editor
 
 ### Usage
 
 1. Run the script with root privileges: `sudo ./backup_script.sh`
+2. Set up or migrate mail delivery: `sudo ./fsarchiver-full-backup-en.sh --mail-setup` (also part of `--setup`). An existing ssmtp configuration (`/etc/ssmtp/ssmtp.conf`) is detected and taken over; the result is `/etc/msmtprc` (root, 0600), on NixOS `/etc/msmtp-password` plus a `programs.msmtp` block
 
 ## Detailed Features
 
@@ -113,7 +113,7 @@ Stay informed about your backup processes with detailed email notifications:
 - **Success Notifications**: Detailed completion reports with runtime statistics
 - **Error Alerts**: Comprehensive error reports with diagnostic information
 - **Interruption Notices**: Notifications when backups are manually interrupted
-- **SSMTP Validation**: Automatic checking of email configuration before backup starts
+- **Mail Validation**: Automatic checking of the msmtp configuration before the backup starts; a leftover ssmtp setup keeps working with a warning until it is migrated
 
 ### Advanced Path Exclusions
 
@@ -164,7 +164,7 @@ Multiple validation layers ensure backup integrity:
 Common issues and solutions:
 
 1. **Permission Denied Errors**: Ensure you're running the script with sudo or as root
-2. **Email Notifications Not Working**: Script validates SSMTP configuration and provides specific error messages
+2. **Email Notifications Not Working**: Run `--mail-setup` - it tests the connection (`msmtp --serverinfo`) and sends a test email, with hints on STARTTLS/SSL and login errors
 3. **Backup Failing for Specific Partitions**: Verify the partition paths in `BACKUP_PARAMETERS`
 4. **Out of Space Errors**: Script detects and reports insufficient disk space errors
 5. **Network Drive Issues**: Check network connectivity and mount status
